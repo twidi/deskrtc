@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.superpowers/
+
+# Working documents and measurements: kept on the disk, out of the
+# repository. They describe ONE machine — its host names, its addresses, its
+# desktop — and the probes type on that desktop for real.
+.local/
+
+# Local rules: the machine, not the project.
+AGENTS.local.md
+CLAUDE.local.md
+
+# Build artefacts of `uv build`.
+dist/

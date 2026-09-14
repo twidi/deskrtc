@@ -1,0 +1,679 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- `user-scalable=no`: the zoom of the PAGE is replaced by the zoom of the
+     VIDEO (zoom.js). Without that, the pinch zooms both at once. -->
+<meta name="viewport" content="width=device-width, initial-scale=1,
+      maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>DeskRTC</title>
+<!-- Combined digest of the served files, substituted by `signaling.py`.
+     The panel reads it and displays it: the user compares it with the
+     "web version" line of the log of the server. -->
+<meta name="deskrtc-version" content="{{version}}">
+<!-- **Before the first paint** (26). `panel.js` is a module: it runs after
+     the page is parsed, and a light theme applied there would come after a
+     dark flash. This is the same rule as `applyTheme()` in `panel.js`, and
+     the only place it is written twice — by necessity, not by accident. -->
+<script>
+  try {
+    var choice = localStorage.getItem("deskrtc.theme");
+    document.documentElement.dataset.theme =
+      (choice === "dark" || choice === "light") ? choice
+        : (matchMedia("(prefers-color-scheme: light)").matches
+             ? "light" : "dark");
+  } catch (err) {
+    // `localStorage` throws in some private modes. The dark palette is the
+    // default of the style sheet, so there is nothing to repair.
+    console.warn("[deskrtc] theme not read", err);
+  }
+</script>
+<style>
+  /* **The two palettes** (26). Every colour of this page is one of these
+     names, and `data-theme` on `<html>` says which set is live.
+
+     `panel.js` resolves the CHOICE — "system", "dark" or "light" — into one
+     of the two, so the style sheet never has to ask the system anything and
+     the light values are written once. */
+  :root, :root[data-theme="dark"] {
+    color-scheme: dark;
+    --fg: #ddd;               /* text */
+    --fg-dim: #999;           /* keys of the "Info" list, labels */
+    --fg-faint: #777;         /* help under a slider */
+    --page-bg: #111;
+    --void: #000;             /* behind the video, and around it */
+    --surface: rgba(20,20,20,.94);      /* panel, pane, banner */
+    --surface-bar: rgba(20,20,20,.85);  /* icons of the bar */
+    --surface-key: rgba(40,40,40,.9);   /* keys of the pane */
+    --surface-log: rgba(0,0,0,.4);
+    --raise: rgba(255,255,255,.07);     /* header of the panel */
+    --raise-2: rgba(255,255,255,.1);    /* buttons of the panel */
+    --hover: rgba(255,255,255,.18);
+    --line: #444;             /* frames */
+    --line-strong: #666;      /* buttons */
+    --line-soft: #555;        /* fields */
+    --on-fg: #111;            /* what is pressed: inverted */
+    --on-bg: #ddd;
+    --shadow: rgba(0,0,0,.6);
+    --term-bg: #000;          /* the text area, which is a terminal */
+    --term-fg: #0f0;
+    --warn: #f96;             /* the report line of the pane */
+    --mods-fg: #ffd08a;   --mods-line: #8a6a3a;
+    --edit-fg: #9fd0ff;   --edit-line: #3a5a8a;
+    --nav-fg: #a8e6a8;    --nav-line: #3a7a3a;
+    --fn-fg: #e0a8e6;     --fn-line: #7a3a7a;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --fg: #1c1c1c;
+    --fg-dim: #5a5a5a;
+    --fg-faint: #767676;
+    --page-bg: #f2f2f2;
+    --void: #c8c8c8;
+    --surface: rgba(250,250,250,.96);
+    --surface-bar: rgba(250,250,250,.92);
+    --surface-key: rgba(236,236,236,.95);
+    --surface-log: rgba(0,0,0,.05);
+    --raise: rgba(0,0,0,.05);
+    --raise-2: rgba(0,0,0,.06);
+    --hover: rgba(0,0,0,.12);
+    --line: #c4c4c4;
+    --line-strong: #a0a0a0;
+    --line-soft: #b4b4b4;
+    --on-fg: #fff;
+    --on-bg: #333;
+    --shadow: rgba(0,0,0,.22);
+    --term-bg: #fbfbfb;
+    --term-fg: #0a6b0a;
+    --warn: #b34700;
+    --mods-fg: #7a4a00;   --mods-line: #c8a05a;
+    --edit-fg: #10457f;   --edit-line: #7aa3d6;
+    --nav-fg: #1d6b1d;    --nav-line: #86c486;
+    --fn-fg: #7a1d7a;     --fn-line: #cf9ed4;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--page-bg);
+               color: var(--fg); font: 14px system-ui, sans-serif;
+               overscroll-behavior: none; }
+
+  /* Video zone: it receives the gestures, and crops the zoomed image. */
+  #zone { position: fixed; inset: 0; overflow: hidden;
+          background: var(--void);
+          touch-action: none; user-select: none; -webkit-user-select: none; }
+  /* The video carries the NATIVE size of the desktop, in CSS pixels. It is
+     the transformation of `View.transformCss()` that reduces it to the zone:
+     one single scale factor, therefore one single source of truth.
+     `object-fit` has gone for the same reason — `zoom.js` redoes it by
+     hand. */
+  /* Mouse mode: the local pointer disappears. The one of the PC is in the
+     video, and two pointers on the screen would contradict each other. */
+  #zone.mouse-mode { cursor: none; }
+  #screen { position: absolute; top: 0; left: 0; display: block;
+            transform-origin: 0 0; will-change: transform;
+            opacity: 0; background: var(--void); }
+  #screen.ready { opacity: 1; }
+
+  /* Temporary banner: it disappears when the stream starts. */
+  #banner { position: fixed; top: 1rem; left: 50%; z-index: 3;
+            transform: translateX(-50%); max-width: 80vw;
+            padding: .5rem .9rem; border-radius: 6px; text-align: center;
+            background: var(--surface); pointer-events: none; }
+  #banner.hidden-banner { display: none; }
+
+  /* Floating icon bar. It is THIS one that `panel.js` positions, in pixels.
+     The icons are side by side and move together; only `#menu` answers the
+     drag, the others are only buttons. */
+  #bar { position: fixed; z-index: 5; display: flex; gap: 6px; }
+  /* `box-sizing: border-box` and `padding: 0`: without them, the default
+     border and padding of a `button` add up to the 44 px, and the real width
+     of the bar is no longer the 144 px that `panel.js` takes as a
+     fallback — three icons of 44 and two gaps of 6. */
+  #bar button { box-sizing: border-box; padding: 0;
+                width: 44px; height: 44px; border-radius: 50%;
+                border: 1px solid var(--line-strong); color: var(--fg);
+                background: var(--surface-bar); font-size: 20px;
+                line-height: 1; cursor: pointer; touch-action: none;
+                user-select: none; -webkit-user-select: none; }
+  /* The icon of the panel is the only drag handle of the bar.
+     `#bar #menu` and not `#menu`: the grouped rule above carries
+     `cursor: pointer` with a stronger specificity, and it overrode `grab`.
+     The handle no longer differed from an ordinary button. */
+  #bar #menu { cursor: grab; }
+  #bar #menu:active { cursor: grabbing; }
+  /* Active mode: colours inverted. The title says which one, for whoever
+     does not see the difference of colour. */
+  #bar button[aria-pressed="true"] { color: var(--on-fg);
+                                     background: var(--on-bg);
+                                     border-color: var(--on-bg); }
+
+  /* The keyboard pane. `z-index: 3`, under `#panel` (4) and `#bar` (5).
+     `#banner` sits at 3 too and the two never meet: it is at the top of the
+     screen and it lets every pointer through. */
+  /* **A floating window**, placed by `panel.js` like `#bar`: fixed width,
+     height of its own content, and `left`/`top` from the code (24.6).
+
+     **The height follows the content**, and that is what makes the drag
+     possible: the pane only scrolls when it does not fit the visible band,
+     which on a phone means both the keypad AND the software keyboard at
+     once — and touching a key closes the software keyboard. The rest of the
+     time nothing scrolls, so a finger on the background can only mean one
+     thing, move the window.
+
+     **`#keyboard-board` is the scroller, and the pane is not.** A child with
+     `overflow: auto` gets an automatic minimum size of zero in a flex
+     column, which once collapsed the keypad to 0 px and pushed Send out of
+     the box — measured at 412x550 in Chrome, 24 px of overflow and a send
+     button nothing could touch. The board carries `min-height: 0` ON PURPOSE
+     now, and every other child `flex: 0 0 auto`: what cannot be shown is
+     scrolled, never cut.
+
+     `touch-action: none` on the pane, `pan-y` on the board. The browser
+     keeps the strictest value it finds between the finger and the box that
+     scrolls, and it stops AT that box: the board's `pan-y` is the last word
+     for a touch inside it, and the pane's `none` never reaches it.
+
+     **That is why the drag surfaces inside the board cannot be declared in
+     CSS.** `touch-action: none` on the cluster would take the scroll away
+     from every key in it, since the browser would meet that `none` on the
+     way up. `panel.js` refuses the scroll on `touchstart` instead, for the
+     named surfaces and for them alone (24.6). */
+  #keyboard-pane { position: fixed; z-index: 3;
+                   width: min(92vw, 340px);
+                   display: flex; flex-direction: column; gap: 8px;
+                   padding: 8px; box-sizing: border-box; overflow: hidden;
+                   border: 1px solid var(--line); border-radius: 8px;
+                   box-shadow: 0 4px 16px var(--shadow);
+                   touch-action: none; cursor: grab;
+                   background: var(--surface); }
+  #keyboard-pane:active { cursor: grabbing; }
+  /* `cursor` is inherited, and the text area would show the open hand of a
+     thing you can drag. It is the one surface you cannot. The buttons carry
+     `cursor: pointer` of their own, further down. */
+  #keyboard-text, #keyboard-secret { cursor: auto; }
+  /* `flex: 0 0 auto`: the text area keeps the height the user gave it and
+     neither stretches nor is squeezed. The board gives way instead. */
+  #keyboard-text, #keyboard-secret {
+                   flex: 0 0 auto; min-height: 3rem; resize: vertical;
+                   box-sizing: border-box; padding: 6px;
+                   border: 1px solid var(--line-soft); border-radius: 6px;
+                   background: var(--term-bg); color: var(--term-fg);
+                   font: 15px/1.3 ui-monospace, monospace; }
+  /* An `<input>` has no `resize`, and one line of text in a tall box reads
+     better in the middle of it than glued to the top. */
+  #keyboard-secret { resize: none; }
+  /* The text and its two buttons, side by side. The text area takes the
+     width that is left and the HEIGHT the buttons make: `stretch` is the
+     default alignment, so the row is as tall as its tallest child and the
+     box follows. `resize: vertical` still wins over it, so the user can make
+     it taller and the pane grows with it. */
+  #keyboard-top { display: flex; gap: 6px; align-items: stretch; }
+  #keyboard-text, #keyboard-secret { flex: 1 1 auto; }
+  /* An author `display` beats `[hidden]` of the browser, so the box that is
+     put away needs its own line, like the six other hideable elements. */
+  /* One line per id, and never a grouped selector: the rail of
+     `test_signaling.py` looks for `#id[hidden] {` and a comma defeats it.
+     That rigidity is the point — it is what makes the rail mechanical. */
+  #keyboard-secret[hidden] { display: none; }
+  #keyboard-reveal[hidden] { display: none; }
+  #keyboard-actions { flex: 0 0 auto; display: flex; flex-direction: column;
+                      gap: 4px; }
+  /* The two icons: an arrow that sends, a cross that empties. The label is
+     in `title` and `aria-label`, because an icon says nothing to a screen
+     reader and little to a hand that hesitates. */
+  #keyboard-actions button { font-size: 16px; }
+
+  /* **Gone when it says nothing**, and not merely empty: an empty line of
+     its own height, between two gaps, put 28 px between the text area and
+     the keys where the window's own padding is 8. `:empty` takes it out of
+     the column, so the one gap that is left is exactly that padding. */
+  #keyboard-report { min-height: 1.1em; font-size: 12px; color: var(--warn); }
+  #keyboard-report:empty { display: none; }
+
+  /* The strip is low: it carries no key, only what opens the keys and what
+     moves the window. Its own middle is empty, so it drags too. */
+  #keyboard-strip { display: flex; justify-content: space-between;
+                    align-items: center; }
+  /* The eye rides with the button it belongs to: `space-between` spreads
+     THREE parts, and a fourth child would push them apart instead (29). */
+  #keyboard-strip .pair { display: flex; gap: 4px; }
+  /* **The eye.** Bigger than the 12 px of the labels beside it: it is an
+     action, not a word, and it was barely visible at their size. Its colour
+     is the full one for the same reason. */
+  /* TWO ids, like the cursor of the grip: `#keyboard-strip button` carries
+     the dim colour with one id and one element, and it beats one id alone.
+
+     **And that is why the pressed colour has to be restated below.** Two ids
+     is (2,0,0); the inversion of `#keyboard-pane button[aria-pressed="true"]`
+     is only (1,1,1). So the rule above wins the COLOUR while the inversion
+     still wins the BACKGROUND — light on light in the dark theme, dark on
+     dark in the light one. The icon vanished in both, reported from the
+     phone with two photographs. A rule that outranks a state must carry that
+     state itself. */
+  #keyboard-pane #keyboard-reveal { display: flex; align-items: center;
+                                    justify-content: center; padding: 0 6px;
+                                    color: var(--fg); }
+  #keyboard-pane #keyboard-reveal[aria-pressed="true"] { color: var(--on-fg); }
+  #keyboard-reveal svg { width: 20px; height: 20px; display: block;
+                         fill: none; stroke: currentColor; stroke-width: 2;
+                         stroke-linecap: round; stroke-linejoin: round; }
+  /* The bar is the STATE, and the style sheet is what draws it: pressed
+     means the text is shown, so the eye is open and the bar goes (29). */
+  #keyboard-reveal[aria-pressed="true"] .slash { display: none; }
+
+  #keyboard-pad { display: flex; flex-wrap: wrap; gap: 4px; }
+
+  /* **The cluster**: the modifiers in a column, the square of the caret, and
+     Esc/Tab/Enter in a column. `space-between` puts the spare width into the
+     two gaps, which is where the finger grabs the window (24.6). */
+  #keyboard-cluster { display: flex; gap: 12px;
+                      justify-content: space-between; }
+  #keyboard-mods, #keyboard-edit { display: flex; flex-direction: column;
+                                   gap: 4px; }
+
+  /* **Only the board scrolls, and it holds every key.** The text area and
+     its two icons keep their place above it, and nothing else does: they are
+     what one always needs, and the cluster alone is 148 px that a phone in
+     landscape does not have.
+
+     **`overflow-y: auto` is what makes it the one that gives way**, and it
+     is the very rule that once broke this pane: a flex child that scrolls
+     gets an automatic minimum size of ZERO, while every other child of the
+     pane is one row tall and cannot go under its own height. So the shrink
+     algorithm takes everything from the board and nothing from the rest —
+     which is now the wanted outcome, not the defect. `min-height: 0` says
+     it out loud; the browser already applies it.
+
+     The board can therefore reach zero, on a phone in landscape with its
+     software keyboard up, where the text area and Send are the only things
+     that matter anyway. It never clips: what it cannot show, it scrolls. */
+  #keyboard-board { display: flex; flex-direction: column; gap: 6px;
+                    flex: 1 1 auto; min-height: 0; overflow-y: auto;
+                    touch-action: pan-y; }
+
+  /* **The square of a numeric keypad**, which is the arrangement every hand
+     knows: `Home` `Up` `PgUp`, then `Left` and `Right` around a middle that
+     stays EMPTY — the `5` of a keypad carries no movement — then `End`
+     `Down` `PgDn`. A fourth row under it for what pushes the text aside.
+
+     Three fixed columns of 52 px: the square keeps its shape instead of
+     stretching to the width of the window, and the empty middle is the
+     widest drag surface of the pane (24.6). */
+  #keyboard-nav { display: grid; grid-template-columns: repeat(3, 52px);
+                  gap: 4px; justify-content: start; }
+  #keyboard-nav [data-key="home"]      { grid-area: 1 / 1; }
+  #keyboard-nav [data-key="up"]        { grid-area: 1 / 2; }
+  #keyboard-nav [data-key="pageup"]    { grid-area: 1 / 3; }
+  #keyboard-nav [data-key="left"]      { grid-area: 2 / 1; }
+  #keyboard-nav [data-key="right"]     { grid-area: 2 / 3; }
+  #keyboard-nav [data-key="end"]       { grid-area: 3 / 1; }
+  #keyboard-nav [data-key="down"]      { grid-area: 3 / 2; }
+  #keyboard-nav [data-key="pagedown"]  { grid-area: 3 / 3; }
+  #keyboard-nav [data-key="insert"]    { grid-area: 4 / 1; }
+  #keyboard-nav [data-key="delete"]    { grid-area: 4 / 2; }
+  #keyboard-nav [data-key="backspace"] { grid-area: 4 / 3; }
+
+  /* Six columns, so F1 to F6 and F7 to F12 read as the two halves of the
+     row of a real keyboard. Twelve in one line would give buttons 23 px
+     wide on this window, well under what a finger hits. */
+  #keyboard-function { display: grid; grid-template-columns: repeat(6, 1fr);
+                       gap: 4px; }
+
+
+  /* **A `display` of the author beats `[hidden]` of the browser**, whatever
+     the specificity: the rule of the user agent is a NORMAL declaration, and
+     any author rule wins over it. Without these two lines the pane and the
+     keypad were drawn at every page load, at the top of the video, on top of
+     `#zone` and eating every touch there — while `panel.js` set `hidden`
+     faithfully and `panel.test.mjs` checked the property, which was true.
+     The five other hideable elements of this page each carry the same line. */
+  #keyboard-pane[hidden] { display: none; }
+  #keyboard-board[hidden] { display: none; }
+  #keyboard-pad[hidden] { display: none; }
+  #keyboard-pane button { box-sizing: border-box; min-width: 34px;
+                          height: 34px; padding: 0 6px;
+                          border: 1px solid var(--line-strong);
+                          border-radius: 6px;
+                          color: var(--fg); background: var(--surface-key);
+                          font-size: 14px; line-height: 1; cursor: pointer;
+                          touch-action: manipulation; user-select: none;
+                          -webkit-user-select: none; }
+  /* An armed modifier, like the toggles of the bar: colours inverted. */
+  #keyboard-pane button[aria-pressed="true"] { color: var(--on-fg);
+                                               background: var(--on-bg);
+                                               border-color: var(--on-bg); }
+  #keyboard-pane button:disabled { opacity: .4; cursor: default; }
+
+  /* The two buttons of the strip, AFTER `#keyboard-pane button` for the
+     same reason as the colours below: same specificity, later wins. */
+  #keyboard-strip button { height: 24px; font-size: 12px;
+                           color: var(--fg-dim); }
+  /* **The handle of the folded pane.** Folded, there is almost no empty
+     surface left to press, so this button is the one a finger finds. The
+     cursor says on a PC what the label says everywhere — and it needs TWO
+     ids to beat the `cursor: pointer` of `#keyboard-pane button`, which
+     carries one id and one element. */
+  #keyboard-pane #keyboard-grip { cursor: grab; }
+  #keyboard-pane #keyboard-grip:active { cursor: grabbing; }
+
+  /* **One look per group**, so a finger finds what it wants without reading.
+     AFTER `#keyboard-pane button`, and that is not a matter of taste: the two
+     selectors carry the same specificity — one id, one element — so the later
+     one wins. Written before it, every colour below was overridden and every
+     key stayed grey.
+
+     The armed state of a modifier wins over all of them all the same: its
+     selector carries an attribute more. */
+  #keyboard-mods button { color: var(--mods-fg);
+                          border-color: var(--mods-line); }
+  #keyboard-edit button { color: var(--edit-fg);
+                          border-color: var(--edit-line); }
+  /* 12 px, because `Home` is the widest label of the cluster and the columns
+     are fixed: the shape of a keyboard is worth more than one point of
+     font. */
+  #keyboard-nav button { color: var(--nav-fg); border-color: var(--nav-line);
+                         font-size: 12px; }
+  #keyboard-function button { color: var(--fn-fg);
+                              border-color: var(--fn-line);
+                              font-size: 12px; }
+
+  #panel { position: fixed; z-index: 4; width: 17rem; max-width: 92vw;
+           max-height: 85vh; overflow: auto;
+           border: 1px solid var(--line);
+           border-radius: 8px; background: var(--surface);
+           box-shadow: 0 4px 16px var(--shadow); }
+  #panel[hidden] { display: none; }
+  #handle { padding: .45rem .7rem; cursor: grab; font-weight: 600;
+            background: var(--raise);
+            border-bottom: 1px solid var(--line); touch-action: none;
+            user-select: none; -webkit-user-select: none; }
+  #handle:active { cursor: grabbing; }
+  #panel .row { display: flex; align-items: center; gap: .5rem;
+                justify-content: space-between; padding: .4rem .7rem; }
+  #panel button { padding: .3rem .7rem; font: inherit; font-size: 12px;
+                  color: var(--fg); background: var(--raise-2);
+                  border: 1px solid var(--line-soft); border-radius: 4px;
+                  cursor: pointer; }
+  #panel button:hover { background: var(--hover); }
+  /* **A rule over it**, and over `#logout` below: three blocks, and each one
+     acts on something else. What is above changes the tool itself — the
+     theme of the device, the screen of the browser. This one opens the three
+     panes. The last one ends the session (26). */
+  .toggles { display: flex; gap: .4rem; padding: .45rem .7rem .5rem;
+             border-top: 1px solid var(--line); }
+  /* No height of their own: they take the padding of `#panel button`, so they
+     line up with "Fit", "Reset" and "Log out". */
+  .toggles button { flex: 1; }
+  /* Open state: colours inverted, and nothing else. The `▸`/`▾` markers that
+     used to sit here are gone — the inversion is legible enough, and
+     `aria-pressed` is what carries the state to a screen reader anyway. */
+  .toggles button[aria-pressed="true"] { color: var(--on-fg);
+                                         background: var(--on-bg);
+                                         border-color: var(--on-bg); }
+  #info { margin: 0; padding: 0 .7rem .5rem; list-style: none;
+          font-size: 12px; line-height: 1.5; }
+  #info[hidden] { display: none; }
+  #info li { display: flex; gap: .5rem; justify-content: space-between; }
+  #info .key { color: var(--fg-dim); white-space: nowrap; }
+  #info .value { text-align: right; word-break: break-word; }
+  /* Settings pane: one row per setting, full-width slider. */
+  #settings { margin: 0; padding: 0 .7rem .5rem; font-size: 12px; }
+  #settings[hidden] { display: none; }
+  #settings .setting { padding: .35rem 0; }
+  #settings .setting-head { display: flex; gap: .5rem;
+                            justify-content: space-between;
+                            align-items: baseline; }
+  #settings .label { color: var(--fg-dim); }
+  #settings .value { font-variant-numeric: tabular-nums; }
+  #settings input[type=range] { width: 100%; margin: .25rem 0 0;
+                                accent-color: var(--fg); touch-action: none; }
+  #settings .help { color: var(--fg-faint); font-size: 11px;
+                    line-height: 1.35; }
+  #settings button { width: 100%; margin-top: .3rem; }
+  #log-title { margin: .2rem .7rem .15rem; font-size: 11px;
+               color: var(--fg-faint); }
+  #log-title[hidden] { display: none; }
+  #log { margin: 0 .7rem .5rem; padding: .3rem .4rem; max-height: 11rem;
+         overflow: auto; list-style: none; border: 1px solid var(--line);
+         border-radius: 4px; background: var(--surface-log);
+         font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+         color: var(--fg-dim); cursor: copy; }
+  #log[hidden] { display: none; }
+  /* The first block of buttons: the theme of the device, then the screen of
+     the browser. Neither touches the image, and both sit over the rule that
+     opens `.toggles`. */
+  #theme { display: flex; gap: .4rem; padding: .4rem .7rem .2rem; }
+  #theme button { flex: 1; }
+  #theme button[aria-pressed="true"] { color: var(--on-fg);
+                                       background: var(--on-bg);
+                                       border-color: var(--on-bg); }
+  #display { padding: .2rem .7rem .45rem; }
+  #display button { width: 100%; }
+  /* **A rule of its own over "Log out".** It ends the session, it cannot be
+     undone, and a thumb that missed the button above it used to find this
+     one. A wide margin did the same job before; a rule says WHY. */
+  #logout { margin: 0; padding: .5rem .7rem .6rem;
+            border-top: 1px solid var(--line); }
+  #logout button { width: 100%; }
+</style>
+</head>
+<body>
+  <div id="zone">
+    <video id="screen" autoplay playsinline muted></video>
+  </div>
+
+  <div id="banner">Connecting…</div>
+
+  <div id="bar">
+    <button id="menu" type="button" aria-expanded="false"
+            aria-controls="panel" title="Panel">≡</button>
+    <button id="mouse-toggle" type="button" aria-pressed="false"
+            title="Move the PC pointer">↖</button>
+    <button id="keyboard-toggle" type="button" aria-pressed="false"
+            title="Type on the PC">⌨</button>
+    <!-- The clipboard of the PC, brought here (28). One direction only: the
+         other one already exists, since a text pasted into the box and sent
+         is the clipboard of the phone going the other way. -->
+    <!-- `⧉` and not `📋`: the second carries an EMOJI presentation that no
+         variation selector takes back on Android, so it stayed in colour
+         while the three icons beside it follow the text. U+29C9 is a plain
+         glyph, it inherits `color`, and it reads as "duplicate" (28). -->
+    <button id="clipboard" type="button"
+            title="Copy the clipboard of the PC">⧉</button>
+  </div>
+
+  <!-- The keyboard pane (24.6). A floating window: `panel.js` places it, the
+       user drags it by its background, and its place is remembered. Under
+       `#panel` and `#bar` in the stack, so that the two toggles stay
+       reachable whatever the user does with it. It is clamped into the
+       VISUAL viewport, because the software keyboard of a phone does not
+       shrink the layout one. -->
+  <section id="keyboard-pane" hidden aria-label="Keyboard">
+    <!-- The text and what acts on it, side by side. The two buttons are
+         icons in a column on the right, and the text area takes the height
+         they make. They come BEFORE the keys, and that is not a matter of
+         taste: the board below scrolls when it does not fit, and the button
+         that sends must never be the one you have to scroll to. -->
+    <div id="keyboard-top">
+      <textarea id="keyboard-text" autocapitalize="off" autocomplete="off"
+                autocorrect="off" spellcheck="false"
+                aria-label="Text to send"></textarea>
+      <!-- The same box, for a secret (29). An `<input>` and not a text area,
+           because `type="password"` does not exist on the second one. It
+           takes the place of the first, never both at once, and what it
+           holds NEVER reaches `localStorage`. -->
+      <input type="password" id="keyboard-secret" hidden
+             autocapitalize="off" autocomplete="off" autocorrect="off"
+             spellcheck="false" aria-label="Secret to send">
+      <div id="keyboard-actions">
+        <button type="button" id="keyboard-send" title="Send"
+                aria-label="Send">&#x27A4;</button>
+        <button type="button" id="keyboard-clear" title="Clear"
+                aria-label="Clear">&#x2715;</button>
+      </div>
+    </div>
+    <div id="keyboard-report" role="status"></div>
+    <!-- The strip: what opens the keys on the left, what drags the window on
+         the right. Folded, the pane has almost no empty surface left, and
+         `#keyboard-grip` is then the only handle a finger can find (24.6).
+         It sends no key: it is the one button of the pane that is not one. -->
+    <div id="keyboard-strip">
+      <button type="button" id="keyboard-more" aria-expanded="false"
+              aria-controls="keyboard-board">&#x25BE; Show more</button>
+      <!-- Between the two, and `space-between` spreads the three (29). The
+           eye is WRAPPED with it, so that the three parts stay three: glued
+           to the button it belongs to, and not spread away from it. It shows
+           only in the secret mode — a box one cannot read is a box one types
+           a wrong character into and never knows. -->
+      <span class="pair">
+        <button type="button" id="keyboard-password" aria-pressed="false"
+                title="Type a secret">Password</button>
+        <!-- **Drawn, not written.** No glyph of Unicode has the shape of an
+             eye but the emoji one, which carries a colour presentation that
+             no variation selector takes back (28). This is an almond and a
+             pupil in `currentColor`, so it follows the theme and the size
+             like every other icon of this page. The bar across it is the
+             state: `aria-pressed` decides, in the style sheet, so that
+             nothing here has to rewrite the drawing. -->
+        <button type="button" id="keyboard-reveal" hidden aria-pressed="false"
+                title="Show what is typed"
+                aria-label="Show what is typed">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M1 12s4.2-6.5 11-6.5S23 12 23 12s-4.2 6.5-11 6.5S1 12 1 12z"/>
+            <circle cx="12" cy="12" r="3.1"/>
+            <path class="slash" d="M4 4 20 20"/>
+          </svg>
+        </button>
+      </span>
+      <button type="button" id="keyboard-grip"
+              title="Drag to move the window"
+              aria-label="Drag to move the window">&#x283F; Move</button>
+    </div>
+    <!-- The board: EVERY key, and the only thing that scrolls. The text
+         area and its two icons are the only things that keep their place,
+         because they are the only things one always needs (24.8).
+
+         The cluster is in it — the four modifiers in a column, the square of
+         the caret, and Esc/Tab/Enter in a column — and its gaps are drag
+         surfaces all the same. `touch-action` cannot say that, because it
+         would have to forbid the scroll for the keys as well; `panel.js`
+         says it instead, on `touchstart`, target by target (24.6). -->
+    <div id="keyboard-board" hidden>
+      <div id="keyboard-cluster">
+        <div id="keyboard-mods"></div>
+        <div id="keyboard-nav"></div>
+        <div id="keyboard-edit"></div>
+      </div>
+      <div id="keyboard-function"></div>
+      <div id="keyboard-pad" hidden></div>
+    </div>
+  </section>
+
+  <section id="panel" hidden aria-label="Panel">
+    <header id="handle">DeskRTC</header>
+    <div class="row">
+      <span>Zoom: <b id="level">1.0×</b></span>
+      <button type="button" id="fit">Fit</button>
+    </div>
+    <div class="row" id="visible">Visible: —</div>
+    <!-- The theme (26). Three choices and not a switch: "system" is a real
+         answer, and the only one that follows the phone when it turns dark
+         by itself at night. Saved on THIS device, like the sliders. -->
+    <div id="theme" role="group" aria-label="Theme">
+      <button type="button" id="theme-system" aria-pressed="true">System</button>
+      <button type="button" id="theme-dark" aria-pressed="false">Dark</button>
+      <button type="button" id="theme-light" aria-pressed="false">Light</button>
+    </div>
+    <!-- Full screen (25). With the theme, over the rule: both act on how
+         the tool is shown, and neither touches the image. The page can leave
+         full screen without this button — `Esc`, a gesture of the system —
+         so the label follows `fullscreenchange` and never the click. -->
+    <div id="display">
+      <button type="button" id="fullscreen"
+              aria-pressed="false">&#x26F6; Full screen</button>
+    </div>
+    <div class="toggles">
+      <button type="button" id="toggle-info" aria-expanded="false"
+              aria-pressed="false" aria-controls="info">Info</button>
+      <button type="button" id="toggle-log" aria-expanded="false"
+              aria-pressed="false" aria-controls="log">Log</button>
+      <button type="button" id="toggle-settings" aria-expanded="false"
+              aria-pressed="false" aria-controls="settings">Settings</button>
+    </div>
+    <ul id="info" hidden></ul>
+    <!-- Settings of the gestures. Remembered per device: the `localStorage`
+         is already specific to the browser, so the phone keeps its values and
+         the PC keeps its own. -->
+    <div id="settings" hidden>
+      <div class="setting">
+        <label class="setting-head" for="speed-range">
+          <span class="label">Edge speed</span>
+          <span class="value" id="speed-value">—</span>
+        </label>
+        <input type="range" id="speed-range">
+      </div>
+      <div class="setting">
+        <label class="setting-head" for="edge-range">
+          <span class="label">Edge band</span>
+          <span class="value" id="edge-value">—</span>
+        </label>
+        <input type="range" id="edge-range">
+        <p class="help" id="edge-help"></p>
+      </div>
+      <div class="setting">
+        <label class="setting-head" for="inertia-range">
+          <span class="label">Pan inertia</span>
+          <span class="value" id="inertia-value">—</span>
+        </label>
+        <input type="range" id="inertia-range">
+        <p class="help">Touch only: after a flick, the image goes on and
+          slows down. The travel is the speed of the finger times this
+          duration. 0 stops the image with the finger.</p>
+      </div>
+      <div class="setting">
+        <label class="setting-head" for="scroll-speed-range">
+          <span class="label">Scroll speed</span>
+          <span class="value" id="scroll-speed-value">—</span>
+        </label>
+        <input type="range" id="scroll-speed-range">
+        <p class="help">Three fingers, or the wheel. &times;1 makes the
+          content follow the finger exactly, at every zoom.</p>
+      </div>
+      <div class="setting">
+        <label class="setting-head" for="scroll-inertia-range">
+          <span class="label">Scroll inertia</span>
+          <span class="value" id="scroll-inertia-value">—</span>
+        </label>
+        <input type="range" id="scroll-inertia-range">
+      </div>
+      <button type="button" id="reset">Reset</button>
+    </div>
+    <!-- Log of the session. The phone has no console: one touch copies the
+         whole block, version header included. -->
+    <p id="log-title" hidden aria-live="polite">Tap to copy</p>
+    <ol id="log" hidden role="button" tabindex="0"
+        aria-label="Session log, activate to copy"></ol>
+    <form id="logout" method="post" action="/logout">
+      <button type="submit">Log out</button>
+    </form>
+  </section>
+
+  <!-- The URLs carry the digest of the content: a cache that keeps `/app.js`
+       can no longer serve a stale version, the URL has changed. The import
+       map does the same for the modules that `app.js` imports. The match is
+       made on the RESOLVED URL, not on the text: the key `./zoom.js` is
+       resolved against the URL of THIS page, the specifier `./zoom.js` of
+       `app.js` against the URL of `app.js`. Both give `/zoom.js` here, where
+       everything is served at the root — moving a file into a subfolder would
+       break the match in silence. The map must precede the first module. -->
+  <script type="importmap">
+  {"imports": {"./zoom.js": "./zoom.js?v={{v:zoom.js}}",
+               "./panel.js": "./panel.js?v={{v:panel.js}}",
+               "./mouse.js": "./mouse.js?v={{v:mouse.js}}",
+               "./settings.js": "./settings.js?v={{v:settings.js}}",
+               "./momentum.js": "./momentum.js?v={{v:momentum.js}}",
+               "./clicks.js": "./clicks.js?v={{v:clicks.js}}",
+               "./scroll.js": "./scroll.js?v={{v:scroll.js}}",
+               "./keyboard.js": "./keyboard.js?v={{v:keyboard.js}}"}}
+  </script>
+  <script type="module" src="app.js?v={{v:app.js}}"></script>
+</body>
+</html>

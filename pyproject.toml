@@ -1,0 +1,39 @@
+[project]
+name = "deskrtc"
+version = "0.1.0"
+description = "Access to the Linux desktop from a phone, over WebRTC"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = 'Stéphane "Twidi" Angel', email = "s.angel@twidi.com" },
+]
+requires-python = ">=3.14"
+dependencies = [
+    "aiohttp>=3.14",
+    "dbus-fast>=5.0",
+]
+
+# A dependency GROUP and not an extra (PEP 735): `uv sync` installs the groups
+# by default and leaves the extras alone, so an extra would be uninstalled the
+# first time anything ran `uv run`.
+[dependency-groups]
+dev = ["pytest>=9.0", "pytest-asyncio>=1.4"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/deskrtc"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+filterwarnings = [
+    # PyGObject deprecates its own API from its own overrides, at the import
+    # of `gi`. It is not our code, and we do not call that function. We mask
+    # this one message, not the category.
+    "ignore:GLib\\.unix_signal_add_full is deprecated; use GLibUnix\\.signal_add_full instead:gi.PyGIDeprecationWarning",
+]

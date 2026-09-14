@@ -1,0 +1,542 @@
+"""GStreamer pipeline and WebRTC transport.
+
+`make_throttle` caps the frame rate, `VideoSender` carries the pipeline and
+its `webrtcbin`. This module knows neither HTTP nor WebSocket: it does not
+import `signaling`.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+
+import gi
+
+gi.require_version("Gst", "1.0")
+gi.require_version("GstWebRTC", "1.0")
+gi.require_version("GstSdp", "1.0")
+from gi.repository import Gst, GstSdp, GstWebRTC  # noqa: E402
+
+log = logging.getLogger(__name__)
+Gst.init(None)
+
+
+class CaptureError(Exception):
+    """The pipeline cannot start, or has stopped abnormally."""
+
+
+def make_throttle(max_fps: int, clock=time.monotonic):
+    """Pad probe that caps the frame rate at `max_fps` frames per second.
+
+    PipeWire delivers at a variable rate and `videorate` is unusable on this
+    source (spec 4.11). The capping therefore happens here, before
+    `videoconvert` and before the encoder.
+
+    `clock` must be **monotonic**. `time.time()` does not fit: a backwards NTP
+    adjustment would block the stream until the clock catches up with the old
+    deadline.
+
+    `max_fps` at 0 returns a pass-through.
+    """
+    if not max_fps:
+        return lambda pad, info: Gst.PadProbeReturn.OK
+
+    period = 1.0 / max_fps
+    state = {"next": None}
+
+    def probe(pad, info):
+        now = clock()
+        if state["next"] is not None and now < state["next"]:
+            return Gst.PadProbeReturn.DROP
+        if state["next"] is None:
+            # On start we begin from now plus one period. Otherwise the second
+            # frame would pass at once: a burst of one frame.
+            state["next"] = now + period
+        else:
+            next_time = state["next"] + period
+            # After a dead time, we start again from now plus one period.
+            # `max(now, ...)` would bring the deadline back to now exactly,
+            # and would let one frame too many through.
+            state["next"] = next_time if next_time > now else now + period
+        return Gst.PadProbeReturn.OK
+
+    return probe
+
+
+X264_STAGE = ("x264enc tune=zerolatency speed-preset=veryfast pass=qual "
+              "quantizer={qp} bitrate={bitrate} vbv-buf-capacity=1000 key-int-max=60")
+VA_STAGE = "vah264lpenc qpi={qp} qpp={qp} key-int-max=60"
+
+
+def encoder_stage(config) -> str:
+    """Describes the encoder stage of the pipeline, according to `config.encoder`.
+
+    Screen policy (spec 4.1, 5, 6.3): constant quality, no CBR. In
+    `pass=qual`, `bitrate` is no longer an average target but the VBV ceiling
+    (`vbv-maxrate`): it only applies if the screen moves a lot. CBR starved
+    the keyframe and made the text unreadable for 10 to 15 s.
+    """
+    if config.encoder == "x264":
+        return X264_STAGE.format(qp=config.qp, bitrate=config.bitrate)
+    return VA_STAGE.format(qp=config.qp)
+
+
+def encoded_size(width: int, height: int, max_height: int) -> tuple[int, int]:
+    """The size the pipeline really encodes, from the screen and the ceiling.
+
+    **A ceiling, not a size** (30). The frame keeps the shape of the screen
+    the portal handed over, so a desktop that is not 16:9 no longer travels
+    inside black bars: on a 3440x1440 screen with a ceiling of 1080, the old
+    fixed frame carried 1920x804 of desktop and encoded the rest as black;
+    this returns 2580x1080, a third more horizontal detail and no black at
+    all.
+
+    **It never scales up.** A 1366x768 screen is sent as it is: enlarging it
+    costs pixels to encode and returns no detail, because there is none to
+    return.
+
+    Both sides are rounded DOWN to an even number, which H.264 requires and
+    which keeps the result under the ceiling. The ratio then moves by less
+    than a pixel, and `inject.py` measures what it really got rather than
+    trusting the arithmetic.
+    """
+    if width <= 0 or height <= 0:
+        raise CaptureError(f"stream size not usable: {width}x{height}")
+    if height <= max_height:
+        kept_width, kept_height = width, height
+    else:
+        kept_height = max_height
+        kept_width = round(width * max_height / height)
+    return (max(2, kept_width - kept_width % 2),
+            max(2, kept_height - kept_height % 2))
+
+
+class VideoSender:
+    """One GStreamer pipeline and its `webrtcbin`.
+
+    Knows neither HTTP nor WebSocket. The `on_*` callbacks are called in the
+    asyncio loop of the caller.
+    """
+
+    def __init__(self, config, ice, fd=None, node_id=None, source="pipewiresrc",
+                 size=None):
+        if source == "pipewiresrc" and (fd is None or node_id is None):
+            raise CaptureError("source pipewiresrc: fd and node_id are mandatory")
+        # **The size comes from the portal, not from the configuration** (30).
+        # `session.py` computes it from the screen the user really picked;
+        # the fallback is the ceiling in a 16:9 frame, which is only ever
+        # used by a test that builds a sender without a stream.
+        self._size = size or (round(config.max_height * 16 / 9) // 2 * 2,
+                              config.max_height)
+        self._config = config
+        self._ice = ice
+        self._fd = fd
+        self._node_id = node_id
+        self._source = source
+        self._encoder_name = "x264enc" if config.encoder == "x264" else "vah264lpenc"
+        self._loop = None
+        self._pipeline = None
+        self._webrtc = None
+        self._stopped = False
+        self._gathering_started = False
+        # Future of the offer in progress. `stop()` waits for it before
+        # deciding whether it must wait for the end of the gathering:
+        # otherwise it would read `_gathering_started` before
+        # `_create_offer_blocking` sets it, and would cut the pipeline during
+        # `set-local-description` (spec 4.14).
+        self._offer = None
+        # Futures of the threads in progress for the answer and the
+        # candidates. `stop()` waits for them: see `_track`.
+        self._in_flight = set()
+        # Every live GObject reference is kept here: otherwise SIGSEGV, spec 4.4.
+        self._refs = []
+        # appsink → appsrc bridge, repeat frame (spec 4.16).
+        self._input = None
+        self._relay = None
+        self._caps_set = False
+        # `_last_frame` is written by a GStreamer thread and read by the
+        # asyncio loop: both go through this lock.
+        self._lock = threading.Lock()
+        self._last_frame = None
+        # The buffer belongs to its sample. We keep the sample alive as long
+        # as we keep the buffer, spec 4.4.
+        self._last_sample = None
+        self._repeat_handle = None
+        # Number of repeat frames pushed. Read by the tests.
+        self.repeats = 0
+        self.on_ice_candidate = None
+        self.on_state_change = None
+        self.on_error = None
+
+    # --- construction ---
+
+    def _description(self):
+        c = self._config
+        width, height = self._size
+        if self._source == "pipewiresrc":
+            source = (f"pipewiresrc fd={self._fd} path={self._node_id} "
+                      "do-timestamp=true name=src ! video/x-raw")
+        else:
+            source = ("videotestsrc is-live=true pattern=ball name=src "
+                      "! video/x-raw,format=BGRA,framerate=60/1")
+        stage = encoder_stage(c)
+        # Two branches in ONE single pipeline. The first ends on `input`, the
+        # second starts from `relay`. The bridge between the two is in Python:
+        # it re-emits the last frame after a silence (spec 4.16).
+        #
+        # `async=false` on `input` is mandatory: the source is live, it only
+        # produces in PLAYING, and a sink waiting for a preroll would leave
+        # the pipeline in PAUSED. `webrtcbin` handles its own asynchronous
+        # state changes itself.
+        #
+        # `max-buffers=1 leaky-type=downstream` on `relay`: `webrtcbin` blocks
+        # its pad as long as the connection is not established. Before the
+        # bridge, that back-pressure went back up to the source. `input`
+        # (`drop=true`) breaks it, so `relay` would stack up without limit:
+        # 15 frames/s of NV12 1080p, that is 47 MB/s. We only keep the most
+        # recent one; `downstream` throws the old ones away (verified).
+        return (
+            f"{source} "
+            # `pixel-aspect-ratio=1/1` is NOT decorative. Without it,
+            # `videoscale` keeps the aspect ratio by changing the PAR: a
+            # 1920×1200 desktop scaled down to 1920×1080 comes out in PAR
+            # 9/10, without any black bar (measured with `gst-launch-1.0 -v`).
+            # The image is then squashed, the PAR travels all the way to the
+            # SDP, and above all the page can no longer know where a desktop
+            # pixel falls.
+            #
+            # With the PAR pinned, `add-borders` (true by default) does its
+            # job: the image keeps its proportions and the rest is black.
+            # Measured on one line of the same case: x=0..95 black, x=96..1823
+            # image, x=1824..1919 black. `inject.py` removes exactly this
+            # margin to find the desktop pixel back.
+            f"! videoscale ! video/x-raw,width={width},height={height},"
+            "pixel-aspect-ratio=1/1 "
+            "! videoconvert n-threads=4 ! video/x-raw,format=NV12 "
+            "! appsink name=input max-buffers=1 drop=true sync=false "
+            "async=false emit-signals=true "
+            "appsrc name=relay format=time is-live=true do-timestamp=true "
+            "max-buffers=1 leaky-type=downstream "
+            f"! {stage} "
+            "! video/x-h264,profile=constrained-baseline "
+            "! h264parse "
+            "! rtph264pay config-interval=-1 aggregate-mode=zero-latency pt=96 "
+            "! application/x-rtp,media=video,encoding-name=H264,payload=96 "
+            "! webrtcbin name=wb latency=0")
+
+    async def start(self):
+        self._loop = asyncio.get_running_loop()
+        if Gst.ElementFactory.find(self._encoder_name) is None:
+            raise CaptureError(f"encoder element not found: {self._encoder_name}")
+        try:
+            self._pipeline = Gst.parse_launch(self._description())
+        except Exception as exc:
+            raise CaptureError(f"cannot build the pipeline: {exc}") from exc
+
+        self._webrtc = self._pipeline.get_by_name("wb")
+        # Literal IP address mandatory for STUN, spec 4.5.
+        self._webrtc.set_property("stun-server", self._ice.stun_uri)
+        for uri in self._ice.turn_uris:
+            if not self._webrtc.emit("add-turn-server", uri):
+                log.warning("TURN server refused by webrtcbin: %s", uri.split("@")[-1])
+
+        ready = asyncio.Event()
+        self._webrtc.connect("on-negotiation-needed",
+                             lambda _e: self._to_loop(ready.set))
+        self._webrtc.connect("on-ice-candidate", self._on_candidate)
+        self._webrtc.connect("notify::connection-state", self._on_state)
+
+        # References kept in an attribute: otherwise SIGSEGV, spec 4.4.
+        self._input = self._pipeline.get_by_name("input")
+        self._relay = self._pipeline.get_by_name("relay")
+        self._input.connect("new-sample", self._on_sample)
+        # End of stream: the user stops the sharing from the KDE applet. It is
+        # the `appsink` that sees it, not the bus: it CONSUMES the EOS event,
+        # sets its `eos` property and emits this signal, without posting a
+        # message. The pipeline only posts an EOS when ALL its sinks have
+        # received one, and the `appsink` → `appsrc` bridge propagates nothing
+        # towards `webrtcbin`, the second sink. Measured on a real pipeline.
+        self._input.connect("eos", lambda _sink: self._signal_error("stream-ended"))
+
+        source = self._pipeline.get_by_name("src")
+        source.get_static_pad("src").add_probe(
+            Gst.PadProbeType.BUFFER, make_throttle(self._config.max_fps))
+
+        # `add_signal_watch` attaches a source to the default GLib main
+        # context. Without a GLib.MainLoop (spec 4.3), nobody iterates it and
+        # the signals NEVER leave. Measured in spec 4.15. We therefore go
+        # through a synchronous handler, called by the thread that posts the
+        # message.
+        self._pipeline.get_bus().set_sync_handler(self._on_bus_message)
+
+        if self._pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            await self.stop()
+            raise CaptureError("the pipeline refused to go to PLAYING")
+
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=15)
+        except asyncio.TimeoutError as exc:
+            await self.stop()
+            raise CaptureError("webrtcbin never asked for a negotiation") from exc
+
+        # One-way stream, spec 4.7.
+        transceiver = self._webrtc.emit("get-transceiver", 0)
+        if transceiver is None:
+            await self.stop()
+            raise CaptureError("webrtcbin exposes no transceiver")
+        self._refs.append(transceiver)
+        transceiver.set_property(
+            "direction", GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY)
+
+    # --- signalling ---
+
+    async def create_offer(self):
+        # Without this guard, `stop()` could cut the pipeline while the thread
+        # is inside `set-local-description`: that is exactly the order that
+        # makes the process abort (spec 4.14).
+        if self._stopped or self._webrtc is None:
+            raise CaptureError("create_offer after stop()")
+        self._offer = self._loop.run_in_executor(None, self._create_offer_blocking)
+        # `shield`: if the caller is cancelled, the thread stays inside
+        # `set-local-description`. The future must stay alive so that `stop()`
+        # can wait for it.
+        return await asyncio.shield(self._offer)
+
+    def _create_offer_blocking(self):
+        promise = Gst.Promise.new()
+        self._webrtc.emit("create-offer", None, promise)
+        promise.wait()
+        response = promise.get_reply()
+        # These three references must stay alive until the SDP text is copied,
+        # otherwise SIGSEGV. Spec 4.4.
+        self._refs += [promise, response]
+        offer = response.get_value("offer")
+        self._refs.append(offer)
+        text = offer.sdp.as_text()
+        applied = Gst.Promise.new()
+        self._webrtc.emit("set-local-description", offer, applied)
+        applied.interrupt()
+        # This is where libnice starts gathering. `stop()` must from now on
+        # wait for the end of that gathering, see `_wait_for_gathering`.
+        self._gathering_started = True
+        return text
+
+    async def set_answer(self, sdp):
+        # An answer can arrive after the stop: we ignore it silently.
+        if self._stopped or self._webrtc is None:
+            return
+        await self._track(
+            self._loop.run_in_executor(None, self._apply_answer_blocking, sdp))
+
+    def _apply_answer_blocking(self, sdp):
+        # Local reference: `stop()` can set `self._webrtc` to None while this
+        # thread works.
+        webrtc = self._webrtc
+        if webrtc is None:
+            return
+        ok, message = GstSdp.SDPMessage.new_from_text(sdp)
+        if ok != GstSdp.SDPResult.OK:
+            raise CaptureError("unreadable SDP answer")
+        description = GstWebRTC.WebRTCSessionDescription.new(
+            GstWebRTC.WebRTCSDPType.ANSWER, message)
+        self._refs.append(description)
+        promise = Gst.Promise.new()
+        webrtc.emit("set-remote-description", description, promise)
+        promise.interrupt()
+
+    async def add_ice(self, candidate, mline):
+        # A candidate can arrive after the stop: we ignore it silently.
+        if self._stopped or self._webrtc is None:
+            return
+        webrtc = self._webrtc
+        await self._track(self._loop.run_in_executor(
+            None, lambda: webrtc.emit("add-ice-candidate", mline, candidate)))
+
+    async def _track(self, future):
+        """Keeps a thread future, and protects it from the cancellation.
+
+        Cancelling the coroutine that waits does not stop the thread: it stays
+        inside `set-remote-description` or `add-ice-candidate`. `stop()` would
+        then cut the pipeline while that thread works, the exact order that
+        makes the process abort (spec 4.14). `stop()` therefore waits for
+        `_in_flight`, and `shield` keeps the future alive even if the caller
+        gives up.
+        """
+        self._in_flight.add(future)
+        future.add_done_callback(self._in_flight.discard)
+        await asyncio.shield(future)
+
+    # --- GStreamer callbacks, called from the GStreamer threads ---
+
+    def _to_loop(self, function, *args):
+        if self._loop is not None and not self._loop.is_closed():
+            # We marshal `_run`, never the callback of the caller: the
+            # reference would be frozen at queuing time, and `stop()` could no
+            # longer cancel it.
+            self._loop.call_soon_threadsafe(self._run, function, *args)
+
+    def _run(self, function, *args):
+        # Called in the asyncio loop. A callback queued before `stop()`
+        # arrives after it: it must return at once, otherwise it writes into a
+        # WebSocket that `stop()` has just closed.
+        if self._stopped or function is None:
+            return
+        function(*args)
+
+    def _on_sample(self, sink):
+        """A real frame comes out of the capture. Called by a GStreamer thread.
+
+        It crosses the bridge towards the encoder, and resets the repeat timer
+        to zero (spec 4.16).
+        """
+        if self._stopped or self._relay is None:
+            return Gst.FlowReturn.OK
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        if not self._caps_set:
+            # The caps come from the FIRST sample: `relay` cannot guess them,
+            # and without them the encoder refuses the buffer.
+            self._relay.set_property("caps", sample.get_caps())
+            self._caps_set = True
+        with self._lock:
+            self._last_sample = sample
+            self._last_frame = sample.get_buffer()
+            self._push(self._last_frame)
+        if self._config.repeat_ms:
+            self._to_loop(self._arm_repeat)
+        return Gst.FlowReturn.OK
+
+    def _push(self, buffer):
+        """Pushes a copy of the buffer towards `relay`. The lock is already held.
+
+        The timestamps are reset to zero: `do-timestamp=true` timestamps at
+        push time. Without that, the repeat frame would carry the time of the
+        original frame, and the encoder would reject it.
+        """
+        copy = buffer.copy()
+        copy.pts = copy.dts = copy.duration = Gst.CLOCK_TIME_NONE
+        self._relay.emit("push-buffer", copy)
+
+    def _arm_repeat(self):
+        """Resets the timer to zero. Called in the asyncio loop."""
+        if self._repeat_handle is not None:
+            self._repeat_handle.cancel()
+        self._repeat_handle = self._loop.call_later(
+            self._config.repeat_ms / 1000, self._repeat)
+
+    def _repeat(self):
+        """Re-emits the last frame. Called in the asyncio loop.
+
+        ONE single time per silence: we do not rearm the timer. The decoder of
+        the phone then displays the frame that was stuck, and a frozen screen
+        costs nothing any more (spec 4.16).
+        """
+        self._repeat_handle = None
+        if self._stopped or self._relay is None:
+            return
+        with self._lock:
+            if self._last_frame is None:
+                return
+            self._push(self._last_frame)
+        self.repeats += 1
+
+    def _on_candidate(self, _element, mline, candidate):
+        if self.on_ice_candidate:
+            self._to_loop(self.on_ice_candidate, mline, candidate)
+
+    def _on_state(self, element, _pspec):
+        state = element.get_property("connection-state").value_nick
+        if state == "connected" and self._config.repeat_ms:
+            # The connection has just been established. During the handshake,
+            # `webrtcbin` blocked its pad and `relay` (leaky) kept only the
+            # last frame; the single repeat of that silence has already been
+            # fired. Without this rearming, the screen would stay frozen until
+            # the next gesture of the user (spec 4.16).
+            self._to_loop(self._arm_repeat)
+        if self.on_state_change:
+            self._to_loop(self.on_state_change, state)
+
+    def _on_bus_message(self, _bus, message):
+        # Called from the GStreamer thread that posts the message.
+        # `message.type` is a flag type: it has no `value_nick` attribute.
+        if message.type is Gst.MessageType.ERROR:
+            error, details = message.parse_error()
+            log.error("GStreamer error: %s (%s)", error.message, details)
+            self._signal_error("pipeline-error")
+        elif message.type is Gst.MessageType.EOS:
+            # Safety net only. In practice this message never arrives: the
+            # real source of `stream-ended` is the `eos` signal of the
+            # `appsink`, connected in `start()`. The pipeline only posts an
+            # EOS when ALL its sinks have received one, and the
+            # `appsink` → `appsrc` bridge propagates none towards `webrtcbin`.
+            self._signal_error("stream-ended")
+        # DROP, not PASS: without a GLib.MainLoop (spec 4.3) nobody pops the
+        # bus, and a message left in the queue would stay there until the
+        # pipeline is finalised. We have already read everything here.
+        return Gst.BusSyncReply.DROP
+
+    def _signal_error(self, reason):
+        if self.on_error:
+            self._to_loop(self.on_error, reason)
+
+    # --- stop ---
+
+    async def _wait_for_gathering(self, timeout=8.0):
+        """Waits for `ice-gathering-state == complete`.
+
+        Putting the pipeline into NULL while libnice is still gathering makes
+        the process ABORT, inside `nice_candidate_free`. Measured in spec
+        4.14: 5 crashes out of 10 without this wait, 0 out of 10 with it.
+        """
+        if self._webrtc is None or not self._gathering_started:
+            # `set-local-description` never happened: libnice has started
+            # nothing, so there is nothing to wait for. Without this test,
+            # `stop()` would burn its 8 seconds of guard on every error path
+            # before `create_offer`.
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            state = self._webrtc.get_property("ice-gathering-state")
+            if state.value_nick == "complete":
+                return
+            await asyncio.sleep(0.1)
+        log.warning("ICE gathering not finished after %.0f s, stopping anyway", timeout)
+
+    async def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        # Before any `await`: a timer left armed would push a frame into an
+        # already cut pipeline.
+        if self._repeat_handle is not None:
+            self._repeat_handle.cancel()
+            self._repeat_handle = None
+        self.on_ice_candidate = self.on_state_change = self.on_error = None
+        if self._offer is not None:
+            # Lets `_create_offer_blocking` finish. Cutting the pipeline
+            # during `set-local-description` is the order that makes the
+            # process abort (spec 4.14), and `_gathering_started` would not be
+            # set yet at the moment of deciding whether to wait for the
+            # gathering.
+            await asyncio.gather(self._offer, return_exceptions=True)
+            self._offer = None
+        if self._in_flight:
+            # These threads may be inside webrtcbin. Cutting the pipeline now
+            # would make the process abort (spec 4.14).
+            await asyncio.gather(*self._in_flight, return_exceptions=True)
+            self._in_flight.clear()
+        if self._pipeline is not None:
+            self._pipeline.get_bus().set_sync_handler(None)
+            await self._wait_for_gathering()
+            self._pipeline.set_state(Gst.State.NULL)
+            self._pipeline = None
+        self._webrtc = None
+        self._input = self._relay = None
+        # After `NULL`, the GStreamer threads are stopped: nobody touches
+        # these references any more.
+        with self._lock:
+            self._last_frame = self._last_sample = None
+        self._refs.clear()

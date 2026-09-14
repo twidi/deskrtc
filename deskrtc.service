@@ -1,0 +1,25 @@
+[Unit]
+Description=DeskRTC — desktop access over WebRTC
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/dev/deskrtc
+# The interpreter of the environment, and not `bin/deskrtc.py`. That script
+# starts with `uv run`, which resolves and installs before it runs: useful in
+# a terminal, and one more thing that can fail for a service that has to come
+# up with the session. `uv` fills this environment; systemd only uses it.
+ExecStart=%h/dev/deskrtc/.venv/bin/python -m deskrtc
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+# `kscreen-doctor` is a Qt application (wake of the screen, spec 18). Without
+# this variable, Qt tries xcb and the process aborts. `WAYLAND_DISPLAY`,
+# `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` come, for their part, from
+# `systemctl --user import-environment`: check `systemctl --user
+# show-environment` before you enable the unit.
+Environment=QT_QPA_PLATFORM=wayland
+
+[Install]
+WantedBy=graphical-session.target
