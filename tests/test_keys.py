@@ -179,7 +179,7 @@ def test_every_evdev_code_matches_the_kernel_header():
                 "]": "KEY_RIGHTBRACE", "\\": "KEY_BACKSLASH",
                 ";": "KEY_SEMICOLON", "'": "KEY_APOSTROPHE", "`": "KEY_GRAVE",
                 ",": "KEY_COMMA", ".": "KEY_DOT", "/": "KEY_SLASH",
-                "space": "KEY_SPACE", "escape": "KEY_ESC", "tab": "KEY_TAB",
+                "space": "KEY_SPACE", "+": "KEY_KPPLUS", "*": "KEY_KPASTERISK", "escape": "KEY_ESC", "tab": "KEY_TAB",
                 "enter": "KEY_ENTER", "backspace": "KEY_BACKSPACE",
                 "delete": "KEY_DELETE", "insert": "KEY_INSERT",
                 "up": "KEY_UP", "down": "KEY_DOWN",
@@ -197,11 +197,11 @@ def test_every_evdev_code_matches_the_kernel_header():
         assert keys.EVDEV[name] == codes[macro], name
 
 
-def test_the_legal_set_has_seventy_eight_names():
-    # Four modifiers, twenty-six letters, ten digits, twelve punctuation keys,
+def test_the_legal_set_has_eighty_names():
+    # Four modifiers, twenty-six letters, ten digits, fourteen punctuation keys,
     # fourteen named keys, twelve function keys. It is exactly what 24.8 puts
     # on the screen: every legal key has a button, every button is legal.
-    assert len(keys.EVDEV) == 4 + 26 + 10 + 12 + 14 + 12 == 78
+    assert len(keys.EVDEV) == 4 + 26 + 10 + 14 + 14 + 12 == 80
 
 
 def test_insert_is_one_hundred_and_ten_and_delete_one_hundred_and_eleven():

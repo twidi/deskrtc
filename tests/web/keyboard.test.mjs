@@ -14,19 +14,19 @@ test("the four modifiers are in the order a chord presses them", () => {
   assert.deepEqual(MODIFIERS, ["ctrl", "alt", "shift", "super"]);
 });
 
-test("the buttons cover seventy-four keys, and the four modifiers apart", () => {
-  // `keys.py` holds seventy-eight names, four of which are the modifiers. A
-  // modifier is never a `key` (24.5), so the buttons carry seventy-four.
+test("the buttons cover seventy-six keys, and the four modifiers apart", () => {
+  // `keys.py` holds eighty names, four of which are the modifiers. A
+  // modifier is never a `key` (24.5), so the buttons carry seventy-six.
   const total = KEYS.LETTERS.length + KEYS.DIGITS.length
     + KEYS.PUNCTUATION.length + KEYS.EDIT.length + KEYS.NAV.length
     + KEYS.ERASE.length + KEYS.FUNCTION.length;
-  assert.equal(total, 74);
-  assert.equal(total + MODIFIERS.length, 78);
+  assert.equal(total, 76);
+  assert.equal(total + MODIFIERS.length, 80);
   assert.deepEqual(
     [KEYS.LETTERS.length, KEYS.DIGITS.length, KEYS.PUNCTUATION.length,
      KEYS.EDIT.length, KEYS.NAV.length, KEYS.ERASE.length,
      KEYS.FUNCTION.length],
-    [26, 10, 12, 3, 8, 3, 12]);
+    [26, 10, 14, 3, 8, 3, 12]);
 });
 
 test("the square of the caret is read the way it is drawn", () => {

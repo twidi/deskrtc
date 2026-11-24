@@ -60,6 +60,7 @@
     --warn: #f96;             /* the report line of the pane */
     --mods-fg: #ffd08a;   --mods-line: #8a6a3a;
     --edit-fg: #9fd0ff;   --edit-line: #3a5a8a;
+    --enter-bg: #2f6fb5;  --enter-fg: #fff;
     --nav-fg: #a8e6a8;    --nav-line: #3a7a3a;
     --fn-fg: #e0a8e6;     --fn-line: #7a3a7a;
   }
@@ -88,6 +89,7 @@
     --warn: #b34700;
     --mods-fg: #7a4a00;   --mods-line: #c8a05a;
     --edit-fg: #10457f;   --edit-line: #7aa3d6;
+    --enter-bg: #1d5fa8;  --enter-fg: #fff;
     --nav-fg: #1d6b1d;    --nav-line: #86c486;
     --fn-fg: #7a1d7a;     --fn-line: #cf9ed4;
   }
@@ -366,6 +368,14 @@
                           border-color: var(--mods-line); }
   #keyboard-edit button { color: var(--edit-fg);
                           border-color: var(--edit-line); }
+  /* **Enter is filled**, in the blue of its column: it is the key one looks
+     for most and the smallest of the three. Same size, same place. Its
+     selector carries an attribute more than the rule above, so it wins.
+     Enter is never armed, so no inversion has to beat it. */
+  #keyboard-edit button[data-key="enter"] { color: var(--enter-fg);
+                                            background: var(--enter-bg);
+                                            border-color: var(--enter-bg);
+                                            font-weight: bold; }
   /* 12 px, because `Home` is the widest label of the cluster and the columns
      are fixed: the shape of a keyboard is worth more than one point of
      font. */

@@ -31,9 +31,9 @@ export const MAX_TEXT = 4096;
 const LETTERS = [..."abcdefghijklmnopqrstuvwxyz"];
 const DIGITS = [..."0123456789"];
 
-/** The twelve, `space` included. */
+/** The fourteen, `space` included. `+` and `*` are the keypad ones. */
 const PUNCTUATION = ["-", "=", "[", "]", "\\", ";", "'", "`", ",", ".", "/",
-                     "space"];
+                     "space", "+", "*"];
 
 /** The column on the right of the cluster (24.8). */
 const EDIT = ["escape", "tab", "enter"];
@@ -66,8 +66,8 @@ const FUNCTION = Array.from({ length: 12 }, (_, i) => `f${i + 1}`);
 /**
  * What the pane puts on the screen, and the ONLY legal `key`.
  *
- * Seventy-eight names live in `keys.py`, four of which are the modifiers: a
- * modifier is never a `key` (24.5), so seventy-four are here. Every legal
+ * Eighty names live in `keys.py`, four of which are the modifiers: a
+ * modifier is never a `key` (24.5), so seventy-six are here. Every legal
  * key has a button and every button is a legal key — which is what leaves no
  * silent refusal to explain.
  *

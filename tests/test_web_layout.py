@@ -78,7 +78,7 @@ add('keyboard-nav', ['home', 'up', 'pageup', 'left', 'right',
 add('keyboard-function',
     ['F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12']);
 add('keyboard-pad', [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-                     '-','=','[',']','\\\\',';',"'",'`',',','.','/','Space']);
+                     '-','=','[',']','\\\\',';',"'",'`',',','.','/','Space','+','*']);
 // `Show more` is what opens the board, and the pane starts folded (24.6).
 board.hidden = false;
 // The navigation cluster carries its real labels, placed by `data-key`.

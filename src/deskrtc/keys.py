@@ -40,8 +40,8 @@ MODIFIERS = ("ctrl", "alt", "shift", "super")
 #: Name to **evdev** code, `KEY_A` being 30 and not the 38 of XKB.
 #:
 #: Written by hand, and checked against `/usr/include/linux/input-event-codes.h`
-#: by `tests/test_keys.py`. Seventy-eight names: the four modifiers, the
-#: twenty-six letters, the ten digits, twelve punctuation keys, fourteen named
+#: by `tests/test_keys.py`. Eighty names: the four modifiers, the
+#: twenty-six letters, the ten digits, fourteen punctuation keys, fourteen named
 #: keys and twelve function keys. It is exactly what 24.8 puts on the screen.
 EVDEV = {
     'ctrl': 29,  # KEY_LEFTCTRL
@@ -60,6 +60,14 @@ EVDEV = {
     '.': 52,  # KEY_DOT
     '/': 53,  # KEY_SLASH
     'space': 57,  # KEY_SPACE
+    # `+` and `*` are the KEYPAD keys, not `Shift`+`=` and `Shift`+`8`: a
+    # chord touches no modifier it was not given, so the shifted way would
+    # need a `Shift` the user never armed, and it would move with the layout
+    # of the PC. The keypad keys give the same character on every layout,
+    # whatever the state of NumLock, and applications read `Ctrl`+`+` and
+    # `Ctrl`+`*` from them (zoom).
+    '+': 78,  # KEY_KPPLUS
+    '*': 55,  # KEY_KPASTERISK
     'escape': 1,  # KEY_ESC
     'tab': 15,  # KEY_TAB
     'enter': 28,  # KEY_ENTER
