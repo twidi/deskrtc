@@ -137,6 +137,8 @@ class VideoSender:
         self._encoder_name = "x264enc" if config.encoder == "x264" else "vah264lpenc"
         self._loop = None
         self._pipeline = None
+        self._bus = None
+        self._bus_fd = None
         self._webrtc = None
         self._stopped = False
         self._gathering_started = False
@@ -263,12 +265,19 @@ class VideoSender:
         source.get_static_pad("src").add_probe(
             Gst.PadProbeType.BUFFER, make_throttle(self._config.max_fps))
 
-        # `add_signal_watch` attaches a source to the default GLib main
-        # context. Without a GLib.MainLoop (spec 4.3), nobody iterates it and
-        # the signals NEVER leave. Measured in spec 4.15. We therefore go
-        # through a synchronous handler, called by the thread that posts the
-        # message.
-        self._pipeline.get_bus().set_sync_handler(self._on_bus_message)
+        # **The bus is read by the asyncio loop, through its file
+        # descriptor.** `add_signal_watch` attaches a source to the default
+        # GLib main context, and without a GLib.MainLoop (spec 4.3) nobody
+        # iterates it: the signals NEVER leave (spec 4.15). A Python sync
+        # handler did deliver, but PyGObject leaked one reference per
+        # message to the element that posted it: the pipeline was never
+        # finalised, libnice never closed its sockets, and the process died
+        # of `Too many open files` after some twenty sessions. A message
+        # POPPED from Python is released normally — measured, the pipeline
+        # goes back to one reference.
+        self._bus = self._pipeline.get_bus()
+        self._bus_fd = self._bus.get_pollfd().fd
+        self._loop.add_reader(self._bus_fd, self._drain_bus)
 
         if self._pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             await self.stop()
@@ -458,24 +467,31 @@ class VideoSender:
         if self.on_state_change:
             self._to_loop(self.on_state_change, state)
 
-    def _on_bus_message(self, _bus, message):
-        # Called from the GStreamer thread that posts the message.
-        # `message.type` is a flag type: it has no `value_nick` attribute.
-        if message.type is Gst.MessageType.ERROR:
-            error, details = message.parse_error()
-            log.error("GStreamer error: %s (%s)", error.message, details)
-            self._signal_error("pipeline-error")
-        elif message.type is Gst.MessageType.EOS:
-            # Safety net only. In practice this message never arrives: the
-            # real source of `stream-ended` is the `eos` signal of the
-            # `appsink`, connected in `start()`. The pipeline only posts an
-            # EOS when ALL its sinks have received one, and the
-            # `appsink` → `appsrc` bridge propagates none towards `webrtcbin`.
-            self._signal_error("stream-ended")
-        # DROP, not PASS: without a GLib.MainLoop (spec 4.3) nobody pops the
-        # bus, and a message left in the queue would stay there until the
-        # pipeline is finalised. We have already read everything here.
-        return Gst.BusSyncReply.DROP
+    def _drain_bus(self):
+        """Reads what the bus holds. Called by the asyncio loop.
+
+        `pop_filtered` DISCARDS every message of another type on its way, so
+        the queue is empty when it returns `None`: a message left there would
+        hold a reference to its element until the pipeline is finalised, and
+        the pipeline would then never be.
+        """
+        if self._bus is None:
+            return
+        wanted = Gst.MessageType.ERROR | Gst.MessageType.EOS
+        while (message := self._bus.pop_filtered(wanted)) is not None:
+            # `message.type` is a flag type: it has no `value_nick` attribute.
+            if message.type is Gst.MessageType.ERROR:
+                error, details = message.parse_error()
+                log.error("GStreamer error: %s (%s)", error.message, details)
+                self._signal_error("pipeline-error")
+            elif message.type is Gst.MessageType.EOS:
+                # Safety net only. In practice this message never arrives:
+                # the real source of `stream-ended` is the `eos` signal of the
+                # `appsink`, connected in `start()`. The pipeline only posts
+                # an EOS when ALL its sinks have received one, and the
+                # `appsink` → `appsrc` bridge propagates none towards
+                # `webrtcbin`.
+                self._signal_error("stream-ended")
 
     def _signal_error(self, reason):
         if self.on_error:
@@ -529,9 +545,17 @@ class VideoSender:
             await asyncio.gather(*self._in_flight, return_exceptions=True)
             self._in_flight.clear()
         if self._pipeline is not None:
-            self._pipeline.get_bus().set_sync_handler(None)
+            if self._bus_fd is not None:
+                self._loop.remove_reader(self._bus_fd)
+                self._bus_fd = None
             await self._wait_for_gathering()
             self._pipeline.set_state(Gst.State.NULL)
+            # What the bus received since the reader went away — the change
+            # to NULL posts its own — holds references to the elements.
+            # Flushing drops it, and the bus refuses whatever comes after.
+            if self._bus is not None:
+                self._bus.set_flushing(True)
+                self._bus = None
             self._pipeline = None
         self._webrtc = None
         self._input = self._relay = None

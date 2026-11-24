@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import pathlib
 import threading
 import time
@@ -245,8 +246,8 @@ async def test_the_pipewiresrc_source_requires_fd_and_node_id():
 
 
 async def test_a_bus_error_comes_back_through_on_error():
-    # Proves that set_sync_handler does deliver, where add_signal_watch
-    # delivered nothing without a GLib.MainLoop (spec 4.15).
+    # Proves that the reader on the bus descriptor does deliver, where
+    # add_signal_watch delivered nothing without a GLib.MainLoop (spec 4.15).
     sender = VideoSender(conf(), ICE, source="videotestsrc")
     reasons = []
     sender.on_error = reasons.append
@@ -260,6 +261,66 @@ async def test_a_bus_error_comes_back_through_on_error():
         assert reasons == ["pipeline-error"], reasons
     finally:
         await sender.stop()
+
+
+def open_sockets():
+    """Sockets this process holds, read from `/proc/self/fd`."""
+    count = 0
+    for entry in pathlib.Path("/proc/self/fd").iterdir():
+        try:
+            count += entry.readlink().as_posix().startswith("socket:")
+        except OSError:
+            pass  # the descriptor of the listing itself, already closed
+    return count
+
+
+async def one_session():
+    """One sender, from its start to its stop, with an offer and a gathering."""
+    sender = VideoSender(conf(), ICE, source="videotestsrc")
+    await sender.start()
+    await sender.create_offer()
+    opened = open_sockets()
+    await sender.stop()
+    del sender
+    gc.collect()
+    return opened
+
+
+async def settled_sockets(quiet=0.5):
+    """The socket count once it has not moved for `quiet` seconds.
+
+    libnice closes the sockets of a finalised agent on its own threads,
+    AFTER `stop()` and `gc.collect()` have returned: up to 0.13 s later,
+    measured over a hundred sessions. Reading at once counts them.
+    """
+    loop = asyncio.get_running_loop()
+    count, since = open_sockets(), loop.time()
+    while loop.time() - since < quiet:
+        await asyncio.sleep(0.05)
+        now = open_sockets()
+        if now != count:
+            count, since = now, loop.time()
+    return count
+
+
+async def test_a_stopped_sender_gives_back_every_socket():
+    # libnice closes its sockets when its agent is FINALISED, not when the
+    # pipeline reaches NULL. A Python sync handler on the bus leaked one
+    # reference per message to the element that posted it, so the pipeline
+    # was never finalised: about forty sockets per session stayed open, and
+    # the service died of `Too many open files` after some twenty sessions.
+    #
+    # The first session keeps three sockets for the life of the process,
+    # and only the first one does: something global of the ICE stack.
+    # Measured over thirty sessions. Hence a warm-up, then two sessions.
+    # A leak never comes back down, so waiting for the count to settle
+    # hides none.
+    await one_session()
+    before = await settled_sockets()
+    for _ in range(2):
+        opened = await one_session()
+        assert opened > before, "the agent opened nothing: proves nothing"
+    assert await settled_sockets() == before
 
 
 async def test_a_callback_marshalled_before_stop_does_not_leave_after():
