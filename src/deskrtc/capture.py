@@ -18,6 +18,8 @@ gi.require_version("GstWebRTC", "1.0")
 gi.require_version("GstSdp", "1.0")
 from gi.repository import Gst, GstSdp, GstWebRTC  # noqa: E402
 
+from .bucket import Bucket  # noqa: E402
+
 log = logging.getLogger(__name__)
 Gst.init(None)
 
@@ -65,20 +67,23 @@ def make_throttle(max_fps: int, clock=time.monotonic):
 
 
 X264_STAGE = ("x264enc tune=zerolatency speed-preset=veryfast pass=qual "
-              "quantizer={qp} bitrate={bitrate} vbv-buf-capacity=1000 key-int-max=60")
+              "quantizer={qp} vbv-buf-capacity=0 key-int-max=60")
 VA_STAGE = "vah264lpenc qpi={qp} qpp={qp} key-int-max=60"
 
 
 def encoder_stage(config) -> str:
     """Describes the encoder stage of the pipeline, according to `config.encoder`.
 
-    Screen policy (spec 4.1, 5, 6.3): constant quality, no CBR. In
-    `pass=qual`, `bitrate` is no longer an average target but the VBV ceiling
-    (`vbv-maxrate`): it only applies if the screen moves a lot. CBR starved
-    the keyframe and made the text unreadable for 10 to 15 s.
+    Screen policy (spec 4.1, 4.17): constant quality, no CBR, and no VBV.
+    CBR starved the keyframe and made the text unreadable for 10 to 15 s. The
+    VBV starved every large change: under the PipeWire caps x264 believes it
+    receives 60 frames/s, and refilled it per frame, not per second.
+    `DESKRTC_BITRATE` is enforced by the bucket of `VideoSender`, which skips
+    frames instead of blurring them. `vbv-buf-capacity=0` turns the VBV off;
+    x264 then ignores the `bitrate` property, so the stage does not set it.
     """
     if config.encoder == "x264":
-        return X264_STAGE.format(qp=config.qp, bitrate=config.bitrate)
+        return X264_STAGE.format(qp=config.qp)
     return VA_STAGE.format(qp=config.qp)
 
 
@@ -165,8 +170,21 @@ class VideoSender:
         # as we keep the buffer, spec 4.4.
         self._last_sample = None
         self._repeat_handle = None
+        # The bitrate ceiling, with x264 only (spec 4.17). `vah264lpenc` runs
+        # at a constant quantizer and ignores `DESKRTC_BITRATE`.
+        self._bucket = Bucket(config.bitrate) if config.encoder == "x264" else None
+        # A real frame that arrived while the bucket was in debt. Kept with its
+        # sample, like `_last_frame`, and under the same lock.
+        self._pending_sample = None
+        self._pending_frame = None
+        # Lives in the asyncio loop only: the `appsink` thread never touches it.
+        self._catch_up_handle = None
         # Number of repeat frames pushed. Read by the tests.
         self.repeats = 0
+        # Real frames skipped in debt, and pending frames pushed later. Read by
+        # the tests.
+        self.skipped = 0
+        self.caught_up = 0
         self.on_ice_candidate = None
         self.on_state_change = None
         self.on_error = None
@@ -253,6 +271,14 @@ class VideoSender:
         self._input = self._pipeline.get_by_name("input")
         self._relay = self._pipeline.get_by_name("relay")
         self._input.connect("new-sample", self._on_sample)
+        if self._bucket is not None:
+            # The peer of the src pad of `relay` IS the sink pad of the
+            # encoder: nothing sits between them. Every buffer that leaves the
+            # encoder goes on the wire, real frame or copy alike.
+            encoder = self._relay.get_static_pad("src").get_peer().get_parent_element()
+            encoded = encoder.get_static_pad("src")
+            encoded.add_probe(Gst.PadProbeType.BUFFER, self._count_encoded)
+            self._refs.extend([encoder, encoded])
         # End of stream: the user stops the sharing from the KDE applet. It is
         # the `appsink` that sees it, not the bus: it CONSUMES the EOS event,
         # sets its `eos` property and emits this signal, without posting a
@@ -397,7 +423,10 @@ class VideoSender:
         """A real frame comes out of the capture. Called by a GStreamer thread.
 
         It crosses the bridge towards the encoder, and resets the repeat timer
-        to zero (spec 4.16).
+        to zero (spec 4.16). With x264, while the bucket is in debt, it does
+        NOT cross: it becomes the pending frame, which replaces an older one,
+        and the asyncio loop pushes it once the debt is paid (spec 4.17).
+        Fewer frames, never blurred ones.
         """
         if self._stopped or self._relay is None:
             return Gst.FlowReturn.OK
@@ -410,12 +439,70 @@ class VideoSender:
             self._relay.set_property("caps", sample.get_caps())
             self._caps_set = True
         with self._lock:
-            self._last_sample = sample
-            self._last_frame = sample.get_buffer()
-            self._push(self._last_frame)
-        if self._config.repeat_ms:
+            pushed = self._bucket is None or self._bucket.level() >= 0
+            if pushed:
+                self._last_sample = sample
+                self._last_frame = sample.get_buffer()
+                self._push(self._last_frame)
+                self._pending_sample = self._pending_frame = None
+            else:
+                self._pending_sample = sample
+                self._pending_frame = sample.get_buffer()
+                self.skipped += 1
+        if self._bucket is not None:
+            self._to_loop(self._sync_catch_up)
+        if pushed and self._config.repeat_ms:
             self._to_loop(self._arm_repeat)
         return Gst.FlowReturn.OK
+
+    def _count_encoded(self, _pad, info):
+        """Spends every encoded buffer from the bucket. Called by the encoder thread."""
+        with self._lock:
+            self._bucket.spend(info.get_buffer().get_size())
+        return Gst.PadProbeReturn.OK
+
+    def _sync_catch_up(self):
+        """Arms or cancels the catch-up timer. Called in the asyncio loop.
+
+        The `appsink` thread only hands the decision over: the loop reads the
+        pending frame itself. A flag read on that thread could be stale by the
+        time a cancel runs, and leave a pending frame without a timer on a
+        frozen screen — the repeat would not save it, since it copies the last
+        PUSHED frame.
+        """
+        with self._lock:
+            pending = self._pending_frame is not None
+            delay = self._bucket.seconds_to_zero()
+        if pending and self._catch_up_handle is None:
+            self._catch_up_handle = self._loop.call_later(delay, self._catch_up)
+        elif not pending and self._catch_up_handle is not None:
+            self._catch_up_handle.cancel()
+            self._catch_up_handle = None
+
+    def _catch_up(self):
+        """Pushes the pending frame once the debt is paid. Called in the asyncio loop.
+
+        A pending frame is never lost: the phone always ends on the latest
+        state of the screen (spec 4.17). The pushed frame restarts the repeat
+        timer, like a real one: the decoder needs one more frame to show it.
+        """
+        self._catch_up_handle = None
+        if self._stopped or self._relay is None:
+            return
+        with self._lock:
+            if self._pending_frame is None:
+                return
+            if self._bucket.level() < 0:
+                # A copy or a keyframe spent more meanwhile: wait again.
+                self._catch_up_handle = self._loop.call_later(
+                    self._bucket.seconds_to_zero(), self._catch_up)
+                return
+            self._last_sample, self._last_frame = self._pending_sample, self._pending_frame
+            self._pending_sample = self._pending_frame = None
+            self._push(self._last_frame)
+        self.caught_up += 1
+        if self._config.repeat_ms:
+            self._arm_repeat()
 
     def _push(self, buffer):
         """Pushes a copy of the buffer towards `relay`. The lock is already held.
@@ -436,11 +523,12 @@ class VideoSender:
             self._config.repeat_ms / 1000, self._repeat)
 
     def _repeat(self):
-        """Re-emits the last frame. Called in the asyncio loop.
+        """Re-emits the last PUSHED frame. Called in the asyncio loop.
 
         ONE single time per silence: we do not rearm the timer. The decoder of
         the phone then displays the frame that was stuck, and a frozen screen
-        costs nothing any more (spec 4.16).
+        costs nothing any more (spec 4.16). A skipped frame does not restart
+        the timer, since it reaches no decoder; a caught-up frame does (4.17).
         """
         self._repeat_handle = None
         if self._stopped or self._relay is None:
@@ -530,6 +618,9 @@ class VideoSender:
         if self._repeat_handle is not None:
             self._repeat_handle.cancel()
             self._repeat_handle = None
+        if self._catch_up_handle is not None:
+            self._catch_up_handle.cancel()
+            self._catch_up_handle = None
         self.on_ice_candidate = self.on_state_change = self.on_error = None
         if self._offer is not None:
             # Lets `_create_offer_blocking` finish. Cutting the pipeline
@@ -563,4 +654,5 @@ class VideoSender:
         # these references any more.
         with self._lock:
             self._last_frame = self._last_sample = None
+            self._pending_frame = self._pending_sample = None
         self._refs.clear()

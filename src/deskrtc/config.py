@@ -161,6 +161,12 @@ class Config:
             raise ConfigError(
                 f"DESKRTC_REPEAT_MS must be positive or zero, got {repeat_ms}")
 
+        # The average ceiling of the bucket of the sender (4.17), which divides
+        # by it.
+        bitrate = integer("DESKRTC_BITRATE", 4000)
+        if bitrate < 1:
+            raise ConfigError(f"DESKRTC_BITRATE must be at least 1, got {bitrate}")
+
         stun = env.get("DESKRTC_STUN") or "stun.cloudflare.com:3478"
         stun_host, _, port_txt = stun.partition(":")
         try:
@@ -185,7 +191,7 @@ class Config:
             port=integer("DESKRTC_PORT", 8080),
             max_height=max_height,
             max_fps=max_fps,
-            bitrate=integer("DESKRTC_BITRATE", 4000),
+            bitrate=bitrate,
             encoder=encoder,
             qp=qp,
             repeat_ms=repeat_ms,

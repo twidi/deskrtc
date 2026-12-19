@@ -114,6 +114,14 @@ def test_negative_repeat_ms_refused():
         build({"DESKRTC_REPEAT_MS": "-1"})
 
 
+@pytest.mark.parametrize("value", ["0", "-5"])
+def test_bitrate_under_one_refused(value):
+    # The bucket of the sender divides by it (4.17): a ceiling of zero would
+    # fail in a GStreamer thread, long after the start.
+    with pytest.raises(ConfigError, match="DESKRTC_BITRATE"):
+        build({"DESKRTC_BITRATE": value})
+
+
 def test_unknown_encoder_refused():
     with pytest.raises(ConfigError, match="DESKRTC_ENCODER"):
         build({"DESKRTC_ENCODER": "vp9"})

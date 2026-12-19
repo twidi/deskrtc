@@ -256,7 +256,7 @@ The ones worth knowing:
 |---|---|---|
 | `DESKRTC_SESSION_HOURS` | `8` | Lifetime of the session cookie |
 | `DESKRTC_QP` | `20` | x264 constant quality. Lower is sharper and heavier |
-| `DESKRTC_BITRATE` | `4000` | Ceiling in kbit/s. Bites only when the screen moves a lot |
+| `DESKRTC_BITRATE` | `4000` | Average ceiling in kbit/s. Above it, frames are skipped, never blurred |
 | `DESKRTC_MAX_FPS` | `15` | Frame ceiling. This is troubleshooting, not a game |
 | `DESKRTC_MAX_HEIGHT` | `1080` | Ceiling on the height of the video, never a size. The stream keeps the shape of the screen, and a smaller screen is sent as it is. **The higher this goes, the heavier the stream** — a big screen at full detail is a lot of pixels, and WebRTC will feel it before you do |
 | `DESKRTC_REPEAT_MS` | `250` | Sends the last frame again after a silence. Phones display a frame only when the next one arrives; `0` disables it |

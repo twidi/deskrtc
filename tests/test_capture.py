@@ -14,6 +14,7 @@ from deskrtc.auth import hash_password
 from deskrtc.config import Config  # noqa: E402
 from deskrtc import capture  # noqa: E402
 from deskrtc.capture import CaptureError, VideoSender, encoder_stage  # noqa: E402
+from deskrtc.bucket import Bucket  # noqa: E402
 from deskrtc.turn import IceConfig  # noqa: E402
 
 # scrypt digest of a test password. `Config` requires a well-formed digest;
@@ -39,20 +40,18 @@ def conf(**overrides):
     return Config(**base)
 
 
-def test_encoder_stage_x264_constant_quality_with_a_vbv_ceiling():
-    # Screen policy (Task 12): constant quality, `bitrate` serves as the VBV
-    # ceiling, not as an average target. Without `pass=qual`, `bitrate=` would
-    # drive a CBR that starves the keyframe and makes the text unreadable for
-    # 10 to 15 s.
+def test_encoder_stage_x264_constant_quality_without_a_vbv():
+    # Under the PipeWire caps, x264 believes it receives 60 frames/s and its
+    # VBV refills per frame, not per second: every large change came out
+    # starved (spec 4.17). The ceiling is now a bucket in Python, which skips
+    # frames instead of blurring them.
     text = encoder_stage(conf(qp=20))
     assert "pass=qual" in text
     assert "quantizer=20" in text
-    assert "bitrate=1000" in text
-    assert "vbv-buf-capacity=1000" in text
-    # A single occurrence of `bitrate=`, the one of the VBV ceiling in
-    # `pass=qual`. A residual CBR (`bitrate=` without `pass=qual`) would
-    # starve the keyframe again.
-    assert text.count("bitrate=") == 1
+    assert "vbv-buf-capacity=0" in text
+    # No `bitrate=` at all: without `pass=qual` it would drive a CBR, and
+    # with it x264 ignores it once the VBV is off.
+    assert "bitrate=" not in text
 
 
 def without_backpressure(sender):
@@ -99,6 +98,22 @@ def count_on_the_encoder_pad(sender, seen):
     pad.add_probe(
         Gst.PadProbeType.BUFFER,
         lambda _pad, _info: (seen.append(time.monotonic()), Gst.PadProbeReturn.OK)[1])
+
+
+class FakeBucket:
+    """Stands in for `Bucket`: the test sets the level and the delay by hand."""
+
+    def __init__(self, value=1.0, delay=0.05):
+        self.value, self.delay, self.spent = value, delay, []
+
+    def level(self):
+        return self.value
+
+    def spend(self, size):
+        self.spent.append(size)
+
+    def seconds_to_zero(self):
+        return 0.0 if self.value >= 0 else self.delay
 
 
 def test_description_relays_the_frames_through_an_appsink_appsrc_bridge():
@@ -163,6 +178,9 @@ async def test_one_single_repeat_frame_per_silence():
         await asyncio.sleep(1.2)
         assert len(seen) - mark == 1, f"{len(seen) - mark} frames instead of one"
         assert sender.repeats == 1
+        # At `bitrate=1000` the bucket never runs dry on `videotestsrc`: no
+        # skip, or this test would pass or fail for the wrong reason.
+        assert sender.skipped == 0
     finally:
         await sender.stop()
 
@@ -195,6 +213,126 @@ async def test_stop_cancels_the_repeat_timer():
     # Beyond the deadline: the repeat does not leave after `stop()`.
     await asyncio.sleep(0.8)
     assert sender.repeats == 0
+
+
+def test_the_va_sender_has_no_bucket():
+    # `vah264lpenc` runs at a constant quantizer and ignores
+    # `DESKRTC_BITRATE`: it keeps today's behaviour, no skip (4.17).
+    assert VideoSender(conf(encoder="va"), ICE, source="videotestsrc")._bucket is None
+    assert VideoSender(conf(), ICE, source="videotestsrc")._bucket.capacity == 125_000
+
+
+async def test_the_bucket_counts_every_encoded_buffer():
+    class Recording(Bucket):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.sizes = []
+
+        def spend(self, size):
+            self.sizes.append(size)
+            super().spend(size)
+
+    sender = VideoSender(conf(), ICE, source="videotestsrc")
+    sender._bucket = Recording(1000)
+    without_backpressure(sender)
+    await sender.start()
+    try:
+        await wait_for(lambda: len(sender._bucket.sizes) >= 3)
+        assert all(size > 0 for size in sender._bucket.sizes)
+        assert sender.skipped == 0
+    finally:
+        await sender.stop()
+
+
+async def test_a_frame_in_debt_is_skipped_then_caught_up():
+    # The last frame of a motion arrives in debt, then the screen freezes:
+    # the phone must still end on that frame (4.17).
+    sender = VideoSender(conf(repeat_ms=0), ICE, source="videotestsrc")
+    bucket = sender._bucket = FakeBucket()
+    without_backpressure(sender)
+    await sender.start()
+    try:
+        seen = []
+        count_on_the_encoder_pad(sender, seen)
+        await wait_for(lambda: bool(seen))
+        bucket.value = -1
+        await wait_for(lambda: sender.skipped >= 3)
+        mark = len(seen)
+        await asyncio.sleep(0.3)
+        assert len(seen) == mark, "a frame in debt reached the encoder"
+        assert sender._catch_up_handle is not None
+        mute_the_source(sender)
+        await asyncio.sleep(0.2)
+        mark = len(seen)
+        bucket.value = 1
+        await wait_for(lambda: sender.caught_up == 1)
+        await asyncio.sleep(0.5)
+        assert len(seen) - mark == 1
+        assert sender._pending_frame is None
+        assert sender._catch_up_handle is None
+    finally:
+        await sender.stop()
+
+
+async def test_a_caught_up_frame_gets_its_repeat():
+    # The decoder of the phone shows frame N only when N+1 arrives (4.16):
+    # a caught-up frame needs its copy like any pushed frame.
+    sender = VideoSender(conf(repeat_ms=200), ICE, source="videotestsrc")
+    bucket = sender._bucket = FakeBucket()
+    without_backpressure(sender)
+    await sender.start()
+    try:
+        await wait_for(lambda: sender._repeat_handle is not None)
+        bucket.value = -1
+        await wait_for(lambda: sender.skipped >= 3)
+        mute_the_source(sender)
+        await asyncio.sleep(0.5)
+        r = sender.repeats
+        bucket.value = 1
+        await wait_for(lambda: sender.caught_up == 1)
+        await wait_for(lambda: sender.repeats == r + 1)
+        # A frozen screen gets nothing more.
+        await asyncio.sleep(0.5)
+        assert sender.repeats == r + 1
+        assert sender.caught_up == 1
+    finally:
+        await sender.stop()
+
+
+async def test_a_real_frame_in_credit_drops_the_pending_frame():
+    # A newer frame pushed in credit makes the pending one stale: it must
+    # never be pushed after it.
+    sender = VideoSender(conf(repeat_ms=0), ICE, source="videotestsrc")
+    bucket = sender._bucket = FakeBucket(delay=10.0)
+    without_backpressure(sender)
+    await sender.start()
+    try:
+        seen = []
+        count_on_the_encoder_pad(sender, seen)
+        await wait_for(lambda: bool(seen))
+        bucket.value = -1
+        await wait_for(lambda: sender._catch_up_handle is not None)
+        bucket.value = 1
+        await wait_for(lambda: sender._catch_up_handle is None)
+        assert sender._pending_frame is None
+        assert sender.caught_up == 0
+    finally:
+        await sender.stop()
+
+
+async def test_stop_cancels_the_catch_up():
+    sender = VideoSender(conf(repeat_ms=0), ICE, source="videotestsrc")
+    bucket = sender._bucket = FakeBucket()
+    await sender.start()
+    # In debt only after `start()`: with no frame at all, `webrtcbin` never
+    # asks for a negotiation and `start()` fails.
+    bucket.value = -1
+    await wait_for(lambda: sender._catch_up_handle is not None)
+    await sender.stop()
+    assert sender._catch_up_handle is None
+    assert sender._pending_frame is None
+    await asyncio.sleep(0.3)
+    assert sender.caught_up == 0
 
 
 async def test_complete_offer_with_videotestsrc():
