@@ -42,6 +42,21 @@ class Bucket:
         self._level = float(self.capacity)
         self._last = clock()
 
+    def set_rate(self, kbps: int) -> None:
+        """Changes the ceiling live (quality slider, 2).
+
+        The time already elapsed is paid at the OLD rate first: it was spent
+        under that ceiling. Then the new rate and its capacity of one second;
+        a level above the new capacity is clamped, a debt is kept as it is —
+        those bytes are already on the wire.
+        """
+        if kbps < 1:
+            raise ValueError(f"the ceiling must be at least 1 kbit/s, got {kbps}")
+        self._refill()
+        self._rate = kbps * 1000 / 8
+        self.capacity = int(self._rate * CAPACITY_SECONDS)
+        self._level = min(self._level, self.capacity)
+
     def _refill(self) -> None:
         now = self._clock()
         self._level = min(self.capacity, self._level + (now - self._last) * self._rate)

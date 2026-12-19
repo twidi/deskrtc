@@ -17,6 +17,7 @@ from .clipboard import Clipboard
 from .config import Config
 from .inject import Injector
 from .portal import PortalError, ScreenCastPortal
+from .quality import profiles
 from .screen import SleepInhibitor, wake_screen
 from .signaling import keep_candidate, send, send_error
 from .turn import get_ice_config
@@ -69,6 +70,11 @@ class Session:
         self._finished = False
         self._offer_sent = False
         self._pending_candidates = []
+        # The profiles of the Quality slider (quality slider, 1). Every
+        # session starts on the default one: a new client replaces the
+        # session, and the page then sends its remembered choice.
+        self._profiles, self._current = profiles(config)
+        self._by_id = {p.id: p for p in self._profiles}
         # Strong references: asyncio keeps none, and the garbage collector can
         # cancel a task that is running.
         self._tasks = set()
@@ -124,6 +130,8 @@ class Session:
             sender.on_state_change = self._state_change
             sender.on_error = self._error
             await sender.start()
+            # The journal says what runs: the default now, every change later.
+            log.info("quality: %s", self._current.describe())
 
             sdp = await sender.create_offer()
             await send(ws, {"type": "offer", "sdp": sdp})
@@ -135,6 +143,9 @@ class Session:
             for mline, candidate in self._pending_candidates:
                 self._emit(ws, mline, candidate)
             self._pending_candidates.clear()
+            # AFTER the offer: the page builds its slider from this, and the
+            # offer is what the page waits for first.
+            await send(ws, self._quality_message())
 
             await self._loop(ws, sender, injector)
 
@@ -327,8 +338,32 @@ class Session:
                     continue
                 sent, dropped, reason = await injector.chord(*codes)
                 await self._typed(ws, "chord", sent, dropped, reason)
+            elif kind == "quality":
+                # Only an id of the list of this server is ever applied. The
+                # type is checked BEFORE the lookup: a list or an object is
+                # unhashable, and the lookup would raise and end the session.
+                # A constant sentence, like every other refusal here.
+                wanted = payload.get("profile")
+                profile = (self._by_id.get(wanted)
+                           if isinstance(wanted, str) else None)
+                if profile is None:
+                    log.warning("quality with an unknown profile, ignored")
+                    continue
+                if profile != self._current:
+                    sender.apply_profile(profile.kbps, profile.fps)
+                    self._current = profile
+                    log.info("quality: %s", profile.describe())
+                # Answered even when nothing changed: the page always paints
+                # what the server applies.
+                await send(ws, self._quality_message())
             else:
                 log.debug("message ignored: %r", kind)
+
+    def _quality_message(self) -> dict:
+        """The profiles of this server, and the one it applies (quality slider, 3)."""
+        return {"type": "quality",
+                "profiles": [p.as_json() for p in self._profiles],
+                "current": self._current.id}
 
     async def _typed(self, ws, kind: str, sent: int, dropped: int,
                      reason: str | None) -> None:

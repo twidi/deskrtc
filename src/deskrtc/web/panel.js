@@ -190,6 +190,20 @@ function decimal(v, decimals = 1) {
 }
 
 /**
+ * A profile of the Quality slider, as the user reads it: `4 Mbit/s · 15 fps`.
+ *
+ * One decimal when the kbit/s are not whole Mbit/s. A frame rate of 0 is no
+ * ceiling at all. Without a bitrate (`va`, which has none), the frame rate
+ * alone: the page never shows a ceiling the server does not apply.
+ */
+export function formatProfile({ kbps, fps }) {
+  const rate = fps === 0 ? "no cap" : `${fps} fps`;
+  if (kbps === null || kbps === undefined) return rate;
+  const mbit = kbps % 1000 === 0 ? String(kbps / 1000) : (kbps / 1000).toFixed(1);
+  return `${mbit} Mbit/s · ${rate}`;
+}
+
+/**
  * Installs the button and the panel.
  *
  * The four parameters are functions, not values: `app.js` replaces its `View`
@@ -207,9 +221,12 @@ function decimal(v, decimals = 1) {
  * @param {() => boolean} [o.onClipboard]  ask the PC for its clipboard, and
  *     say whether the question left (28)
  * @param {(text: string) => void} [o.notice]  one line at the top of the page
+ * @param {(id: string) => boolean} [o.onQuality]  send the id of a profile of
+ *     the Quality slider, and say whether it left
  * @param {object} [o.settings]            object from `settings.js`, or `null`
  * @returns {{ refresh: () => void, typed: (message: object) => void,
- *             forgetKeyboard: () => void, setLive: (open: boolean) => void }}
+ *             forgetKeyboard: () => void, setLive: (open: boolean) => void,
+ *             quality: (message: object) => void }}
  */
 export function createPanel({ view, pc, codecs, fit,
                               onMouseMode = () => {},
@@ -217,6 +234,7 @@ export function createPanel({ view, pc, codecs, fit,
                               onChord = () => {},
                               onClipboard = () => {},
                               notice = () => {},
+                              onQuality = () => false,
                               settings = null }) {
   const bar = document.getElementById("bar");
   const menu = document.getElementById("menu");
@@ -784,6 +802,83 @@ export function createPanel({ view, pc, codecs, fit,
     },
   ];
 
+  // --- Quality slider ---
+  //
+  // Its steps are the profiles of the SERVER, received in a `quality`
+  // message: the server applies only an id of its own list, so the page never
+  // holds a list of its own. The slider shows what the server applies — the
+  // `current` of its last message — except under the finger.
+
+  const qualityField = document.getElementById("quality-range");
+  const qualityValue = document.getElementById("quality-value");
+  // The recap on the zoom row: what RUNS, never the position under the finger.
+  const qualityNow = document.getElementById("quality-now");
+  /** Profiles of the connection, and the id the server applies. */
+  let profiles = [];
+  let currentQuality = null;
+  /** The `current` of the FIRST message of the connection: what Reset sends. */
+  let defaultQuality = null;
+
+  function qualityIndex(id) {
+    return profiles.findIndex((p) => p.id === id);
+  }
+
+  function paintQuality(index) {
+    qualityField.value = String(index);
+    qualityValue.textContent = formatProfile(profiles[index]);
+  }
+
+  /** Before the first message of a connection: nothing to choose from. */
+  function qualityWaiting() {
+    profiles = [];
+    currentQuality = defaultQuality = null;
+    qualityField.disabled = true;
+    qualityValue.textContent = "—";
+    qualityNow.textContent = "";
+  }
+
+  /** A `quality` message of the server. */
+  function quality(message) {
+    if (settings === null) return;
+    const list = Array.isArray(message?.profiles) ? message.profiles : [];
+    if (!list.some((p) => p?.id === message.current)) return;
+    const first = defaultQuality === null;
+    profiles = list;
+    currentQuality = message.current;
+    if (first) {
+      defaultQuality = message.current;
+      // The choice of this device, sent once per connection: a new session
+      // starts on the default profile of the server.
+      const remembered = settings.quality();
+      if (remembered !== null) {
+        if (qualityIndex(remembered) < 0) settings.forgetQuality();
+        else if (remembered !== currentQuality) onQuality(remembered);
+      }
+    }
+    qualityField.min = "0";
+    qualityField.max = String(profiles.length - 1);
+    qualityField.step = "1";
+    qualityField.disabled = false;
+    paintQuality(qualityIndex(currentQuality));
+    qualityNow.textContent = formatProfile(profiles[qualityIndex(currentQuality)]);
+  }
+
+  function installQuality() {
+    qualityWaiting();
+    // The value follows the finger; the profile leaves only when it lifts:
+    // every message reconfigures the pipeline of the PC.
+    qualityField.addEventListener("input", () => {
+      if (profiles.length) paintQuality(Number(qualityField.value));
+    });
+    qualityField.addEventListener("change", () => {
+      const profile = profiles[Number(qualityField.value)];
+      if (profile === undefined) return;
+      settings.setQuality(profile.id);
+      // A profile that did not leave is not the one the server applies.
+      if (!onQuality(profile.id)) paintQuality(qualityIndex(currentQuality));
+    });
+  }
+
   function paintSetting(slider) {
     const v = settings.value(slider.name);
     slider.field.value = String(v);
@@ -797,6 +892,7 @@ export function createPanel({ view, pc, codecs, fit,
       toggleSettings.hidden = true;
       return;
     }
+    installQuality();
     for (const slider of SLIDERS) {
       const rule = settings.rule(slider.name);
       slider.field.min = String(rule.min);
@@ -816,8 +912,13 @@ export function createPanel({ view, pc, codecs, fit,
       ? "Setting of THIS device, by finger. The PC keeps its own."
       : "Setting of THIS device, by mouse. The phone keeps its own.";
     resetButton.addEventListener("click", () => {
+      // Forgets the remembered profile too.
       settings.reset();
       for (const slider of SLIDERS) paintSetting(slider);
+      // The default of the profile is the server's: the one it applied first.
+      if (defaultQuality !== null && !onQuality(defaultQuality)) {
+        paintQuality(qualityIndex(currentQuality));
+      }
     });
   }
 
@@ -1349,6 +1450,9 @@ export function createPanel({ view, pc, codecs, fit,
     // The session went with the socket, and with it any answer it owed.
     if (!socketLive) abandon("The link went, ask again");
     if (!socketLive) forgetKeyboard();
+    // The next session starts on its own default, and gets the remembered
+    // profile again.
+    if (!socketLive && settings !== null) qualityWaiting();
     for (const row of ROWS) {
       for (const button of row.children) button.disabled = !socketLive;
     }
@@ -1652,5 +1756,5 @@ export function createPanel({ view, pc, codecs, fit,
   setLive(false);
   placeBar();
 
-  return { refresh, typed, pasted, forgetKeyboard, setLive };
+  return { refresh, typed, pasted, forgetKeyboard, setLive, quality };
 }

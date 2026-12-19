@@ -167,6 +167,14 @@ const panel = createPanel({
     ws.send(JSON.stringify({ type: "clipboard" }));
     return true;
   },
+  onQuality: (id) => {
+    // It answers whether the profile left, like `onClipboard`: a profile that
+    // did not leave is not the one the server applies, and the slider goes
+    // back to that one.
+    if (!socketOpen()) return false;
+    ws.send(JSON.stringify({ type: "quality", profile: id }));
+    return true;
+  },
   notice: showNotice,
   onMouseMode: (active) => {
     mouseMode = active;
@@ -1715,6 +1723,13 @@ const onSocketMessage = async (event) => {
     // The answer to the only message this page sends about the clipboard
     // (28). `panel.js` owns the promise the write is waiting on.
     panel.pasted(message);
+    return;
+  }
+
+  if (message.type === "quality") {
+    // The profiles of the server and the one it applies. The panel builds the
+    // Quality slider from them, and sends back the remembered choice.
+    panel.quality(message);
     return;
   }
 

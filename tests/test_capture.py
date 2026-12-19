@@ -105,6 +105,7 @@ class FakeBucket:
 
     def __init__(self, value=1.0, delay=0.05):
         self.value, self.delay, self.spent = value, delay, []
+        self.rates = []
 
     def level(self):
         return self.value
@@ -114,6 +115,9 @@ class FakeBucket:
 
     def seconds_to_zero(self):
         return 0.0 if self.value >= 0 else self.delay
+
+    def set_rate(self, kbps):
+        self.rates.append(kbps)
 
 
 def test_description_relays_the_frames_through_an_appsink_appsrc_bridge():
@@ -334,6 +338,62 @@ async def test_stop_cancels_the_catch_up():
     await asyncio.sleep(0.3)
     assert sender.caught_up == 0
 
+
+
+# --- A profile applied live (quality slider, 2) ------------------------------
+
+
+async def test_a_rate_change_re_arms_the_catch_up():
+    # From 1/10 to 12/30 with a 543 kB frame in debt, the pending frame must
+    # leave after ~0.36 s, not after the 4.3 s armed at the old rate: nothing
+    # else re-arms an armed timer, and a frozen screen brings no frame.
+    sender = VideoSender(conf(bitrate=1000), ICE, source="videotestsrc")
+    loop = asyncio.get_running_loop()
+    sender._loop = loop
+    sender._bucket = Bucket(1000)
+    sender._bucket.spend(sender._bucket.capacity + 543_000)
+    sender._pending_frame = object()
+    sender._sync_catch_up()
+    old = sender._catch_up_handle
+    assert old.when() - loop.time() > 4.0
+    sender.apply_profile(12000, 30)
+    assert old.cancelled()
+    assert sender._catch_up_handle.when() - loop.time() < 0.5
+    sender._catch_up_handle.cancel()
+
+
+async def test_a_rate_change_without_a_pending_frame_arms_nothing():
+    sender = VideoSender(conf(), ICE, source="videotestsrc")
+    sender._loop = asyncio.get_running_loop()
+    sender.apply_profile(8000, 30)
+    assert sender._catch_up_handle is None
+    assert sender._bucket.capacity == 1_000_000
+    assert sender._throttle.max_fps == 30
+
+
+def test_the_va_sender_applies_the_frame_rate_only():
+    sender = VideoSender(conf(encoder="va"), ICE, source="videotestsrc")
+    sender.apply_profile(None, 30)
+    assert sender._throttle.max_fps == 30
+    assert sender._bucket is None
+
+
+async def test_a_live_profile_caps_the_running_pipeline():
+    # videotestsrc gives 60 frames/s: the throttle that `start()` installs
+    # must be the one `apply_profile` changes.
+    sender = VideoSender(conf(repeat_ms=0), ICE, source="videotestsrc")
+    without_backpressure(sender)
+    await sender.start()
+    try:
+        sender.apply_profile(1000, 5)
+        seen = []
+        count_on_the_encoder_pad(sender, seen)
+        await asyncio.sleep(0.2)
+        mark = len(seen)
+        await asyncio.sleep(1.0)
+        assert len(seen) - mark <= 7
+    finally:
+        await sender.stop()
 
 async def test_complete_offer_with_videotestsrc():
     candidates = []

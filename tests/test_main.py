@@ -6,6 +6,7 @@ empty function. No test starts a server.
 `main([])` and not `main()`: without an explicit argument, the function would
 read `sys.argv`, so the options of pytest.
 """
+import logging
 import types
 
 import pytest
@@ -16,7 +17,7 @@ from deskrtc.config import ConfigError
 
 
 FAKE_CONFIG = types.SimpleNamespace(
-    host="127.0.0.1", port=8080, encoder="x264", max_fps=15,
+    host="127.0.0.1", port=8080, encoder="x264", max_fps=15, bitrate=4000,
     stun_ip="1.2.3.4", cf_turn_key_id="key")
 
 
@@ -77,6 +78,19 @@ def test_an_invalid_configuration_returns_an_error_code(monkeypatch):
                         lambda *a, **k: pytest.fail("the server must not start"))
     assert entry_point.main([]) == 1
 
+
+
+def test_the_startup_line_names_the_default_profile(monkeypatch, caplog):
+    # The phone may change both ceilings at every connection: the line says
+    # which profile a session STARTS on, not a ceiling (quality slider, 3).
+    _simulated_config(monkeypatch)
+    monkeypatch.setattr(entry_point.web, "run_app", lambda *a, **k: None)
+    with caplog.at_level(logging.INFO):
+        entry_point.main([])
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("listening on"))
+    assert "default profile 4000 kbit/s, 15 fps" in line
+    assert "ceiling" not in line
 
 # --- hash-password subcommand -----------------------------------------------
 

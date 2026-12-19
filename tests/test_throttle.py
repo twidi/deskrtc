@@ -89,3 +89,62 @@ def test_two_instances_are_independent():
     b = make_throttle(15, clock=c)
     assert a(None, None) is KEPT
     assert b(None, None) is KEPT
+
+
+# --- A ceiling changed live (quality slider, 2) ------------------------------
+
+
+def ticks(clock, rate, seconds):
+    """Yields `rate * seconds` times, advancing the clock by `1/rate` after each."""
+    for _ in range(int(rate * seconds)):
+        yield
+        clock.advance(1.0 / rate)
+
+
+def test_a_higher_ceiling_has_no_burst():
+    c = Clock()
+    probe = make_throttle(15, clock=c)
+    assert probe(None, None) is KEPT
+    probe.set_max_fps(30)
+    c.advance(1 / 60)
+    assert probe(None, None) is DROPPED
+    c.advance(1 / 60)
+    assert probe(None, None) is KEPT
+
+
+def test_a_change_holds_the_new_rate():
+    c = Clock()
+    probe = make_throttle(30, clock=c)
+    kept = sum(probe(None, None) is KEPT for _ in ticks(c, 60, 10))
+    probe.set_max_fps(10)
+    kept_after = sum(probe(None, None) is KEPT for _ in ticks(c, 60, 10))
+    assert (kept, kept_after) == (300, 100)
+
+
+def test_a_change_to_zero_lets_everything_through():
+    c = Clock()
+    probe = make_throttle(15, clock=c)
+    probe(None, None)
+    probe.set_max_fps(0)
+    assert all(probe(None, None) is KEPT for _ in ticks(c, 60, 1))
+    assert probe.max_fps == 0
+
+
+def test_a_change_from_zero_has_no_burst():
+    c = Clock()
+    probe = make_throttle(0, clock=c)
+    assert probe(None, None) is KEPT
+    probe.set_max_fps(15)
+    c.advance(1 / 60)
+    assert probe(None, None) is DROPPED
+
+
+def test_no_catch_up_after_a_dead_time_after_a_change():
+    c = Clock()
+    probe = make_throttle(15, clock=c)
+    probe(None, None)
+    probe.set_max_fps(30)
+    c.advance(60.0)
+    assert probe(None, None) is KEPT
+    c.advance(0.001)
+    assert probe(None, None) is DROPPED

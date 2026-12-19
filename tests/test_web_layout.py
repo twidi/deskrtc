@@ -588,3 +588,32 @@ def test_the_function_keys_take_two_rows_of_six():
     assert measured["first"] == 6
     # Wide enough for a finger, which is the reason there are two lines.
     assert measured["width"] >= 34
+
+
+def test_the_zoom_row_holds_the_widest_profile_on_one_line():
+    # The recap of the profile sits between the zoom and Fit. The widest
+    # texts must not wrap nor push Fit out of the panel, on a phone.
+    measured = render("""
+      document.getElementById('panel').hidden = false;
+      document.getElementById('level').textContent = '8.0\u00d7';
+      document.getElementById('quality-now').textContent =
+        '12 Mbit/s \u00b7 30 fps';
+      const box = (id) => document.getElementById(id).getBoundingClientRect();
+      const row = document.getElementById('fit').parentElement
+        .getBoundingClientRect();
+      const now = box('quality-now'), fit = box('fit'), level = box('level');
+      const element = document.getElementById('quality-now');
+      console.log(JSON.stringify({measured: true,
+        nowCut: element.scrollWidth > element.clientWidth,
+        rowRight: row.right, fitRight: fit.right, fitLeft: fit.left,
+        nowRight: now.right, nowHeight: now.height, levelHeight: level.height,
+        nowTop: now.top, levelTop: level.top}));
+    """, 360, 800)
+    m = measured
+    assert m["fitRight"] <= m["rowRight"]
+    assert m["nowRight"] <= m["fitLeft"]
+    # One line: the recap is as tall as the zoom value, and level with it.
+    assert m["nowHeight"] <= m["levelHeight"] * 1.5
+    assert abs(m["nowTop"] - m["levelTop"]) < 4
+    # Whole with the font of this Chrome: the ellipsis is only a safety net.
+    assert not m["nowCut"]

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { KEY, SETTINGS, createSettings }
+import { KEY, QUALITY_KEY, SETTINGS, createSettings }
   from "../../src/deskrtc/web/settings.js";
 import { ZONES_PER_SECOND, MOUSE_EDGE_BAND, TOUCH_EDGE_BAND }
   from "../../src/deskrtc/web/mouse.js";
@@ -15,6 +15,7 @@ function store(content = null) {
     memory,
     getItem: (c) => (memory.has(c) ? memory.get(c) : null),
     setItem: (c, v) => memory.set(c, v),
+    removeItem: (c) => memory.delete(c),
     read: () => JSON.parse(memory.get(KEY)),
   };
 }
@@ -160,6 +161,58 @@ test("reset comes back to the defaults of the device, and saves them", () => {
   assert.equal(d.read().edge, TOUCH_EDGE_BAND);
   assert.equal(d.read().inertia, INERTIA);
   assert.equal(d.read().scrollSpeed, 1);
+});
+
+// --- The profile of the Quality slider ----------------------------------------
+
+test("the quality key keeps its decided value", () => {
+  // Phones already remember a profile under it: renaming it loses them all.
+  assert.equal(QUALITY_KEY, "deskrtc.quality");
+});
+
+test("a chosen profile is saved under its own key and read back", () => {
+  const d = store();
+  const r = createSettings({ storage: d, touch: true });
+  r.setQuality("8000/30");
+  assert.equal(d.memory.get(QUALITY_KEY), "8000/30");
+  assert.equal(createSettings({ storage: d, touch: true }).quality(), "8000/30");
+  r.set("edge", 24);
+  assert.equal("quality" in d.read(), false, "not a field of the settings");
+});
+
+test("with nothing saved, no profile is remembered", () => {
+  assert.equal(createSettings({ storage: store(), touch: true }).quality(), null);
+});
+
+test("forgetting the profile removes it from the storage", () => {
+  const d = store();
+  const r = createSettings({ storage: d, touch: true });
+  r.setQuality("8000/30");
+  r.forgetQuality();
+  assert.equal(r.quality(), null);
+  assert.equal(d.memory.has(QUALITY_KEY), false);
+});
+
+test("reset forgets the profile too", () => {
+  const d = store();
+  const r = createSettings({ storage: d, touch: true });
+  r.setQuality("8000/30");
+  r.reset();
+  assert.equal(r.quality(), null);
+  assert.equal(d.memory.has(QUALITY_KEY), false);
+});
+
+test("a storage that throws breaks nothing for the profile", () => {
+  const fail = () => { throw new Error("refused"); };
+  const r = createSettings({
+    storage: { getItem: fail, setItem: fail, removeItem: fail },
+    touch: true,
+  });
+  assert.equal(r.quality(), null);
+  r.setQuality("8000/30");
+  assert.equal(r.quality(), "8000/30", "the choice holds for this page");
+  r.forgetQuality();
+  assert.equal(r.quality(), null);
 });
 
 // --- The rule exposed to the panel ------------------------------------------

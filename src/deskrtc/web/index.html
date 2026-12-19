@@ -398,6 +398,15 @@
   #handle:active { cursor: grabbing; }
   #panel .row { display: flex; align-items: center; gap: .5rem;
                 justify-content: space-between; padding: .4rem .7rem; }
+  /* The recap of the profile, between the zoom and Fit, on ONE line. The
+     panel is 17rem, 238 px: at 12 px, "Zoom: 8.0×", "12 Mbit/s · 30 fps" and
+     Fit fitted with less than one pixel to spare, and the zoom wrapped. At
+     11 px there are about 8 px left. The zoom never shrinks; the recap does,
+     with an ellipsis, so a wider font on a phone cuts it rather than pushing
+     Fit out of the panel. Dimmed: it repeats what Settings already says. */
+  #panel .zoom { white-space: nowrap; flex-shrink: 0; }
+  #quality-now { white-space: nowrap; font-size: 11px; color: var(--fg-dim);
+                 min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   #panel button { padding: .3rem .7rem; font: inherit; font-size: 12px;
                   color: var(--fg); background: var(--raise-2);
                   border: 1px solid var(--line-soft); border-radius: 4px;
@@ -580,7 +589,10 @@
   <section id="panel" hidden aria-label="Panel">
     <header id="handle">DeskRTC</header>
     <div class="row">
-      <span>Zoom: <b id="level">1.0×</b></span>
+      <span class="zoom">Zoom: <b id="level">1.0×</b></span>
+      <!-- The profile the PC applies, at a glance (Quality slider). Empty
+           until the first `quality` message of the session. -->
+      <span id="quality-now"></span>
       <button type="button" id="fit">Fit</button>
     </div>
     <div class="row" id="visible">Visible: —</div>
@@ -609,10 +621,18 @@
               aria-pressed="false" aria-controls="settings">Settings</button>
     </div>
     <ul id="info" hidden></ul>
-    <!-- Settings of the gestures. Remembered per device: the `localStorage`
-         is already specific to the browser, so the phone keeps its values and
-         the PC keeps its own. -->
+    <!-- Settings. Remembered per device: the `localStorage` is already
+         specific to the browser, so the phone keeps its values and the PC
+         keeps its own. The Quality slider comes first: its steps come from
+         the server, which applies the profile chosen. -->
     <div id="settings" hidden>
+      <div class="setting">
+        <label class="setting-head" for="quality-range">
+          <span class="label">Quality</span>
+          <span class="value" id="quality-value">—</span>
+        </label>
+        <input type="range" id="quality-range" disabled>
+      </div>
       <div class="setting">
         <label class="setting-head" for="speed-range">
           <span class="label">Edge speed</span>

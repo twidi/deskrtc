@@ -208,7 +208,7 @@ It reads in three blocks.
 
 - **Info** — connection and ICE states, frames per second, bitrate, resolution, decoded and dropped frames, jitter buffer, the ICE path really used, the negotiated codec, and the H.264 profiles this browser can receive. It only queries WebRTC while it is open, and never in a background tab.
 - **Log** — the last thirty events, most recent first. It fills up even when closed.
-- **Settings** — five sliders, remembered per device: the speed and the width of the edge pan, the inertia of the touch pan, and the speed and inertia of the three-finger scroll.
+- **Settings** — six sliders, remembered per device. First, **Quality**: a step is a bitrate ceiling and a frame rate ceiling together, from 1 Mbit/s · 10 fps to 12 Mbit/s · 30 fps, applied live by the PC. Then the speed and the width of the edge pan, the inertia of the touch pan, and the speed and inertia of the three-finger scroll.
 
 And **Log out**, under a rule of its own so a thumb does not find it by accident.
 
@@ -256,8 +256,8 @@ The ones worth knowing:
 |---|---|---|
 | `DESKRTC_SESSION_HOURS` | `8` | Lifetime of the session cookie |
 | `DESKRTC_QP` | `20` | x264 constant quality. Lower is sharper and heavier |
-| `DESKRTC_BITRATE` | `4000` | Average ceiling in kbit/s. Above it, frames are skipped, never blurred |
-| `DESKRTC_MAX_FPS` | `15` | Frame ceiling. This is troubleshooting, not a game |
+| `DESKRTC_BITRATE` | `4000` | Average ceiling in kbit/s of the default profile. Above it, frames are skipped, never blurred. The Quality slider changes it live, and the phone sends its remembered profile at every connection |
+| `DESKRTC_MAX_FPS` | `15` | Frame ceiling of the default profile. This is troubleshooting, not a game. The Quality slider changes it live, up to 30 |
 | `DESKRTC_MAX_HEIGHT` | `1080` | Ceiling on the height of the video, never a size. The stream keeps the shape of the screen, and a smaller screen is sent as it is. **The higher this goes, the heavier the stream** — a big screen at full detail is a lot of pixels, and WebRTC will feel it before you do |
 | `DESKRTC_REPEAT_MS` | `250` | Sends the last frame again after a silence. Phones display a frame only when the next one arrives; `0` disables it |
 | `DESKRTC_INPUT` | `1` | `0` stops the server **asking** the portal for the input devices at all. Not a filter — the rights are not claimed |

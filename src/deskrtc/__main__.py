@@ -18,6 +18,7 @@ from aiohttp import web
 
 from .auth import MIN_PASSWORD_LENGTH, hash_password
 from .config import Config, ConfigError
+from .quality import profiles
 from .signaling import create_app, web_digests, web_version
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -97,9 +98,11 @@ def serve() -> int:
         log.error("invalid configuration: %s", exc)
         return 1
 
-    log.info("listening on http://%s:%s | encoder %s | ceiling %s fps | STUN %s",
+    # "default": the phone sends its remembered profile at every connection,
+    # so the environment only gives the one a session starts on.
+    log.info("listening on http://%s:%s | encoder %s | default profile %s | STUN %s",
              config.host, config.port, config.encoder,
-             config.max_fps or "none", config.stun_ip)
+             profiles(config)[1].describe(), config.stun_ip)
     # To compare with the "Version" line of the panel, in the browser: if the
     # two differ, a cache is serving a stale page.
     log.info("web version %s", web_version(web_digests()))

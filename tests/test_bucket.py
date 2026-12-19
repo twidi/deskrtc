@@ -3,6 +3,19 @@ import pytest
 from deskrtc.bucket import Bucket
 
 
+class Clock:
+    """Fake clock, monotonic, advanced by hand."""
+
+    def __init__(self, start=1000.0):
+        self.t = start
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, seconds):
+        self.t += seconds
+
+
 def test_the_capacity_is_one_second_of_the_ceiling():
     assert Bucket(4000, clock=lambda: 0.0).capacity == 500_000
     assert Bucket(1, clock=lambda: 0.0).capacity == 125
@@ -46,3 +59,46 @@ def test_seconds_to_zero():
 def test_a_ceiling_under_one_is_refused():
     with pytest.raises(ValueError):
         Bucket(0)
+
+
+# --- A rate changed live (quality slider, 2) ---------------------------------
+
+
+def test_set_rate_refills_at_the_old_rate_first():
+    clock = Clock()
+    bucket = Bucket(8, clock=clock)          # 1000 B/s, capacity 1000
+    bucket.spend(1000)
+    clock.advance(0.5)
+    bucket.set_rate(16)                      # 2000 B/s, capacity 2000
+    assert bucket.capacity == 2000
+    assert bucket.level() == 500
+
+
+def test_set_rate_clamps_the_level_to_the_new_capacity():
+    clock = Clock()
+    bucket = Bucket(16, clock=clock)         # full at 2000
+    bucket.set_rate(8)
+    assert bucket.level() == 1000
+
+
+def test_set_rate_keeps_a_debt():
+    clock = Clock()
+    bucket = Bucket(8, clock=clock)
+    bucket.spend(3000)                       # level -2000
+    bucket.set_rate(16)
+    assert bucket.level() == -2000
+    assert bucket.seconds_to_zero() == 1.0
+
+
+def test_the_new_rate_refills():
+    clock = Clock()
+    bucket = Bucket(8, clock=clock)
+    bucket.spend(1000)
+    bucket.set_rate(16)
+    clock.advance(0.5)
+    assert bucket.level() == 1000
+
+
+def test_set_rate_refuses_under_one():
+    with pytest.raises(ValueError):
+        Bucket(8).set_rate(0)

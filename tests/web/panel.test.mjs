@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createPanel, log, logText, webVersion }
+import { createPanel, formatProfile, log, logText, webVersion }
   from "../../src/deskrtc/web/panel.js";
 import { KEYS, MAX_TEXT, MODIFIERS }
   from "../../src/deskrtc/web/keyboard.js";
@@ -17,7 +17,7 @@ import { FakeElement, settle, installDom } from "./fake-dom.mjs";
 
 /** The complete markup of the panel, `index.html` being authoritative. */
 const PANEL_IDS = [
-  "bar", "menu", "mouse-toggle", "panel", "handle", "level",
+  "bar", "menu", "mouse-toggle", "panel", "handle", "level", "quality-now",
   "keyboard-toggle", "clipboard", "keyboard-pane", "keyboard-text", "keyboard-report", "keyboard-mods",
   "keyboard-top", "keyboard-cluster", "keyboard-strip", "keyboard-more",
   "keyboard-secret", "keyboard-password", "keyboard-reveal",
@@ -26,7 +26,8 @@ const PANEL_IDS = [
   "keyboard-pad", "keyboard-send", "keyboard-clear",
   "keyboard-actions",
   "visible", "fit", "toggle-info", "toggle-log", "toggle-settings",
-  "info", "log", "log-title", "settings", "speed-range",
+  "info", "log", "log-title", "settings", "quality-range", "quality-value",
+  "speed-range",
   "speed-value", "edge-range", "edge-value", "edge-help",
   "inertia-range", "inertia-value", "fullscreen",
   "theme-system", "theme-dark", "theme-light",
@@ -105,13 +106,15 @@ function videoStats({ timestamp, bytes, delay = 0, count = 0 }) {
 function mount(options = {}) {
   const fake = install(options);
   const state = { view: fakeView, pc: null, calls: 0, fits: 0,
-                  toggles: [] };
+                  toggles: [], qualities: [] };
   const api = createPanel({
     view: () => state.view,
     pc: () => state.pc,
     codecs: () => "H.264 receivable: 42e01f",
     fit: () => { state.fits += 1; },
     onMouseMode: (active) => { state.toggles.push(active); },
+    onQuality: options.onQuality
+      ?? ((id) => { state.qualities.push(id); return true; }),
     settings: options.settings === undefined
       ? createSettings({ storage: null, touch: true })
       : options.settings,
@@ -1039,6 +1042,193 @@ test("the help says which device is set", (t) => {
   t.after(mouse.restore);
   assert.match(mouse.elements.get("edge-help").textContent, /mouse/);
   assert.equal(mouse.elements.get("edge-range").value, "4", "default of the PC");
+});
+
+// --- Quality slider -----------------------------------------------------------
+
+/** The x264 profiles, as the server sends them. */
+const LIST = [[1000, 10], [2000, 15], [3000, 15], [4000, 15], [6000, 20],
+              [8000, 30], [12000, 30]]
+  .map(([kbps, fps]) => ({ id: `${kbps}/${fps}`, kbps, fps }));
+
+function qualityMessage(current) {
+  return { type: "quality", profiles: LIST, current };
+}
+
+/** Settings on a memory storage, with a profile already remembered or not. */
+function remembering(id = null) {
+  const memory = new Map();
+  const storage = {
+    getItem: (k) => (memory.has(k) ? memory.get(k) : null),
+    setItem: (k, v) => memory.set(k, v),
+    removeItem: (k) => memory.delete(k),
+  };
+  const settings = createSettings({ storage, touch: true });
+  if (id !== null) settings.setQuality(id);
+  return settings;
+}
+
+test("formatProfile writes the profile as the user reads it", () => {
+  assert.equal(formatProfile({ kbps: 4000, fps: 15 }), "4 Mbit/s · 15 fps");
+  assert.equal(formatProfile({ kbps: 1000, fps: 10 }), "1 Mbit/s · 10 fps");
+  assert.equal(formatProfile({ kbps: 2500, fps: 15 }), "2.5 Mbit/s · 15 fps");
+  assert.equal(formatProfile({ kbps: 4000, fps: 0 }), "4 Mbit/s · no cap");
+  assert.equal(formatProfile({ kbps: null, fps: 15 }), "15 fps");
+  assert.equal(formatProfile({ kbps: null, fps: 0 }), "no cap");
+});
+
+test("the quality slider waits for the server", (t) => {
+  const m = mount();
+  t.after(m.restore);
+  assert.equal(m.elements.get("quality-range").disabled, true);
+  assert.equal(m.elements.get("quality-value").textContent, "—");
+});
+
+test("the first quality message builds the slider", (t) => {
+  const m = mount();
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  const field = m.elements.get("quality-range");
+  assert.deepEqual([field.min, field.max, field.step, field.value],
+                   ["0", "6", "1", "3"]);
+  assert.equal(field.disabled, false);
+  assert.equal(m.elements.get("quality-value").textContent, "4 Mbit/s · 15 fps");
+  assert.deepEqual(m.state.qualities, []);
+});
+
+test("the value follows the finger and the profile leaves when it lifts", (t) => {
+  const settings = remembering();
+  const m = mount({ settings });
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  const field = m.elements.get("quality-range");
+  field.value = "5";
+  field.emit("input");
+  assert.equal(m.elements.get("quality-value").textContent, "8 Mbit/s · 30 fps");
+  assert.deepEqual(m.state.qualities, [], "nothing leaves while it slides");
+  field.emit("change");
+  assert.deepEqual(m.state.qualities, ["8000/30"]);
+  assert.equal(settings.quality(), "8000/30");
+});
+
+test("the slider shows what the server applies", (t) => {
+  const m = mount();
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  const field = m.elements.get("quality-range");
+  field.value = "5";
+  field.emit("change");
+  m.api.quality(qualityMessage("8000/30"));
+  assert.equal(field.value, "5");
+  assert.equal(m.elements.get("quality-value").textContent, "8 Mbit/s · 30 fps");
+});
+
+test("a remembered profile is sent on the first message only", (t) => {
+  const m = mount({ settings: remembering("8000/30") });
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  assert.deepEqual(m.state.qualities, ["8000/30"]);
+  m.api.quality(qualityMessage("8000/30"));
+  assert.deepEqual(m.state.qualities, ["8000/30"]);
+  assert.equal(m.elements.get("quality-range").value, "5");
+});
+
+test("a remembered profile equal to the current one is not sent", (t) => {
+  const m = mount({ settings: remembering("4000/15") });
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  assert.deepEqual(m.state.qualities, []);
+});
+
+test("a remembered profile unknown to the server is forgotten", (t) => {
+  // A profile chosen under x264, read by a server on `va`, for one.
+  const settings = remembering("99/99");
+  const m = mount({ settings });
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  assert.deepEqual(m.state.qualities, []);
+  assert.equal(settings.quality(), null);
+});
+
+test("reset forgets the profile and sends the default of the connection", (t) => {
+  const settings = remembering();
+  const m = mount({ settings });
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  const field = m.elements.get("quality-range");
+  field.value = "5";
+  field.emit("change");
+  m.api.quality(qualityMessage("8000/30"));
+  m.elements.get("reset").emit("click");
+  assert.equal(m.state.qualities.at(-1), "4000/15");
+  assert.equal(settings.quality(), null);
+});
+
+test("reset before any quality message sends nothing", (t) => {
+  const settings = remembering("8000/30");
+  const m = mount({ settings });
+  t.after(m.restore);
+  m.elements.get("reset").emit("click");
+  assert.deepEqual(m.state.qualities, []);
+  assert.equal(settings.quality(), null);
+});
+
+test("a profile that cannot leave puts the slider back", (t) => {
+  const m = mount({ onQuality: () => false });
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  const field = m.elements.get("quality-range");
+  field.value = "5";
+  field.emit("change");
+  assert.equal(field.value, "3");
+  assert.equal(m.elements.get("quality-value").textContent, "4 Mbit/s · 15 fps");
+});
+
+test("a closed socket puts the slider back to waiting, and the next connection starts over", (t) => {
+  const settings = remembering("8000/30");
+  const m = mount({ settings });
+  t.after(m.restore);
+  m.api.setLive(true);
+  m.api.quality(qualityMessage("4000/15"));
+  m.api.quality(qualityMessage("8000/30"));
+  m.api.setLive(false);
+  assert.equal(m.elements.get("quality-range").disabled, true);
+  assert.equal(m.elements.get("quality-value").textContent, "—");
+
+  m.api.setLive(true);
+  m.api.quality(qualityMessage("4000/15"));
+  assert.deepEqual(m.state.qualities, ["8000/30", "8000/30"]);
+  m.elements.get("reset").emit("click");
+  assert.equal(m.state.qualities.at(-1), "4000/15");
+});
+
+test("a quality message whose current is not in its list changes nothing", (t) => {
+  const m = mount();
+  t.after(m.restore);
+  m.api.quality(qualityMessage("4000/15"));
+  m.api.quality(qualityMessage("5/5"));
+  assert.equal(m.elements.get("quality-range").value, "3");
+  assert.equal(m.elements.get("quality-value").textContent, "4 Mbit/s · 15 fps");
+});
+
+test("the zoom row shows the profile the server applies", (t) => {
+  // A recap at a glance, without opening Settings: what RUNS, so neither the
+  // position under the finger nor a profile sent and not yet applied.
+  const m = mount();
+  t.after(m.restore);
+  const now = m.elements.get("quality-now");
+  assert.equal(now.textContent, "");
+  m.api.quality(qualityMessage("4000/15"));
+  assert.equal(now.textContent, "4 Mbit/s · 15 fps");
+  const field = m.elements.get("quality-range");
+  field.value = "5";
+  field.emit("input");
+  field.emit("change");
+  assert.equal(now.textContent, "4 Mbit/s · 15 fps", "not applied yet");
+  m.api.quality(qualityMessage("8000/30"));
+  assert.equal(now.textContent, "8 Mbit/s · 30 fps");
+  m.api.setLive(false);
+  assert.equal(now.textContent, "", "no session, nothing runs");
 });
 
 test("without settings, the Settings button disappears", (t) => {

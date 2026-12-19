@@ -154,6 +154,8 @@ class FakeSender:
         self.candidates = []
         self.start_failure = None
         self.on_ice_candidate = self.on_state_change = self.on_error = None
+        # Every profile applied live, as `(kbps, fps)`.
+        self.profiles = []
         FakeSender.instances.append(self)
 
     async def start(self):
@@ -168,6 +170,9 @@ class FakeSender:
 
     async def add_ice(self, candidate, mline):
         self.candidates.append((candidate, mline))
+
+    def apply_profile(self, kbps, fps):
+        self.profiles.append((kbps, fps))
 
     async def stop(self):
         self.stopped = True
@@ -1207,3 +1212,97 @@ async def test_the_ceiling_of_the_configuration_is_the_one_applied():
     ws = FakeWs([FakeMessage({"type": "answer", "sdp": "v=0"})])
     await s.run(ws)
     assert FakeSender.instances[0].size == (1280, 720)
+
+
+# --- Quality profiles (quality slider, 3) ------------------------------------
+
+
+def _quality(ws):
+    return [m for m in ws.sent if m["type"] == "quality"]
+
+
+def _quality_lines(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("quality: ")]
+
+
+async def test_the_profiles_are_announced_after_the_offer():
+    ws = FakeWs([FakeMessage({"type": "answer", "sdp": "v=0"})])
+    await session().run(ws)
+    assert ws.types()[:3] == ["ice-servers", "offer", "quality"]
+    message = _quality(ws)[0]
+    assert len(message["profiles"]) == 7
+    assert message["current"] == "4000/15"
+    assert message["profiles"][3] == {"id": "4000/15", "kbps": 4000, "fps": 15}
+
+
+async def test_the_default_profile_is_logged_at_start(caplog):
+    ws = FakeWs([FakeMessage({"type": "answer", "sdp": "v=0"})])
+    with caplog.at_level("INFO"):
+        await session().run(ws)
+    assert _quality_lines(caplog) == ["quality: 4000 kbit/s, 15 fps"]
+
+
+async def test_a_known_profile_is_applied_logged_and_announced(caplog):
+    ws = FakeWs([
+        FakeMessage({"type": "answer", "sdp": "v=0"}),
+        FakeMessage({"type": "quality", "profile": "8000/30"}),
+    ])
+    with caplog.at_level("INFO"):
+        await session().run(ws)
+    assert FakeSender.instances[-1].profiles == [(8000, 30)]
+    assert [m["current"] for m in _quality(ws)] == ["4000/15", "8000/30"]
+    assert _quality_lines(caplog)[-1] == "quality: 8000 kbit/s, 30 fps"
+
+
+async def test_the_current_profile_is_announced_but_not_applied_again(caplog):
+    ws = FakeWs([
+        FakeMessage({"type": "answer", "sdp": "v=0"}),
+        FakeMessage({"type": "quality", "profile": "4000/15"}),
+    ])
+    with caplog.at_level("INFO"):
+        await session().run(ws)
+    assert FakeSender.instances[-1].profiles == []
+    assert [m["current"] for m in _quality(ws)] == ["4000/15", "4000/15"]
+    assert _quality_lines(caplog) == ["quality: 4000 kbit/s, 15 fps"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"profile": "99/99"},
+    {"profile": 8000},
+    {"profile": None},
+    {"profile": ["8000/30"]},
+    {"profile": {"id": "8000/30"}},
+    {},
+])
+async def test_a_bad_profile_is_ignored(bad, caplog):
+    # A list or an object is unhashable: looked up as it is, it would raise
+    # and end the session. The refusal is a constant sentence (the chord
+    # lesson): no client data in the log.
+    ws = FakeWs([
+        FakeMessage({"type": "answer", "sdp": "v=0"}),
+        FakeMessage({"type": "quality", **bad}),
+        FakeMessage({"type": "quality", "profile": "8000/30"}),
+    ])
+    with caplog.at_level("WARNING"):
+        await session().run(ws)
+    assert FakeSender.instances[-1].profiles == [(8000, 30)]
+    assert [m["current"] for m in _quality(ws)] == ["4000/15", "8000/30"]
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelname == "WARNING"]
+    assert warnings == ["quality with an unknown profile, ignored"]
+
+
+async def test_va_announces_frame_rates_only(caplog):
+    ws = FakeWs([
+        FakeMessage({"type": "answer", "sdp": "v=0"}),
+        FakeMessage({"type": "quality", "profile": "30"}),
+    ])
+    with caplog.at_level("INFO"):
+        await session(conf(encoder="va")).run(ws)
+    first = _quality(ws)[0]
+    assert [p["id"] for p in first["profiles"]] == ["10", "15", "20", "30"]
+    assert first["current"] == "15"
+    assert all(p["kbps"] is None for p in first["profiles"])
+    assert FakeSender.instances[-1].profiles == [(None, 30)]
+    assert _quality_lines(caplog) == ["quality: 15 fps", "quality: 30 fps"]

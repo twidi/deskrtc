@@ -22,6 +22,16 @@ import { INERTIA } from "./momentum.js";
 export const KEY = "deskrtc.settings";
 
 /**
+ * `localStorage` key of the profile of the Quality slider, a key of its own.
+ *
+ * The profile is a string id that the SERVER defines (`"4000/15"`), not a
+ * number with bounds: `normalise` would refuse it, and `write()` only writes
+ * the keys of `SETTINGS`. The page never applies it either — it sends it, and
+ * the server refuses an id outside its list.
+ */
+export const QUALITY_KEY = "deskrtc.quality";
+
+/**
  * Description of each setting: bounds, step, and default.
  *
  * A table, and not scattered code: adding a setting later will ask for no
@@ -105,6 +115,29 @@ export function createSettings({ storage, touch } = {}) {
   /** Values read at start-up, clamped. Never `null`. */
   const values = read();
 
+  /** Id of the remembered profile, or `null`. Read once, like `values`. */
+  let quality = readQuality();
+
+  function readQuality() {
+    try {
+      const text = store?.getItem(QUALITY_KEY);
+      return typeof text === "string" && text !== "" ? text : null;
+    } catch (err) {
+      console.warn("[deskrtc] unreadable quality profile", err);
+      return null;
+    }
+  }
+
+  function writeQuality() {
+    try {
+      if (quality === null) store?.removeItem?.(QUALITY_KEY);
+      else store?.setItem(QUALITY_KEY, quality);
+    } catch (err) {
+      // Same as `write()`: the choice holds for this page.
+      console.warn("[deskrtc] quality profile not saved", err);
+    }
+  }
+
   function read() {
     const raw = rawFromStore();
     const output = {};
@@ -165,13 +198,33 @@ export function createSettings({ storage, touch } = {}) {
       return values[name];
     },
 
-    /** Puts everything back to the default of this device, and saves it. */
+    /**
+     * Puts everything back to the default of this device, and saves it. The
+     * profile is forgotten: its default is the server's, not the device's.
+     */
     reset() {
       for (const [name, rule] of Object.entries(SETTINGS)) {
         values[name] = rule.default(isTouch);
       }
       write();
+      quality = null;
+      writeQuality();
       return { ...values };
+    },
+
+    /** Id of the remembered profile of the Quality slider, or `null`. */
+    quality: () => quality,
+
+    /** Remembers the id of a profile chosen on this device. */
+    setQuality(id) {
+      quality = id;
+      writeQuality();
+    },
+
+    /** Forgets the remembered profile. */
+    forgetQuality() {
+      quality = null;
+      writeQuality();
     },
 
     /** Is the device a touch device? Serves the label of the panel. */

@@ -32,9 +32,11 @@ const fake = installDom({
   "keyboard-board", "keyboard-edit", "keyboard-nav", "keyboard-function",
   "keyboard-pad", "keyboard-send", "keyboard-clear",
   "keyboard-actions",
-        "panel", "handle", "level", "visible", "fit", "toggle-info",
+        "panel", "handle", "level", "quality-now", "visible", "fit",
+        "toggle-info",
         "toggle-log", "toggle-settings", "info", "log",
-        "log-title", "settings", "speed-range", "speed-value",
+        "log-title", "settings", "quality-range", "quality-value",
+        "speed-range", "speed-value",
         "edge-range", "edge-value", "edge-help",
         "inertia-range", "inertia-value", "fullscreen",
   "theme-system", "theme-dark", "theme-light",
@@ -2676,6 +2678,24 @@ test("the clipboard button survives a press with no socket", (t) => {
   sends.length = 0;
   button.emit("click");
   assert.equal(sends.filter((m) => m.type === "clipboard").length, 1);
+});
+
+test("a quality message builds the slider and a change sends the profile", (t) => {
+  // Both ends of the `quality` message type, through `app.js`: the server's
+  // list reaches the panel, and the chosen id leaves on the socket.
+  t.after(() => { sends.length = 0; });
+  const profiles = [[1000, 10], [2000, 15], [3000, 15], [4000, 15],
+                    [6000, 20], [8000, 30], [12000, 30]]
+    .map(([kbps, fps]) => ({ id: `${kbps}/${fps}`, kbps, fps }));
+  WebSocket.last.onmessage({ data: JSON.stringify(
+    { type: "quality", profiles, current: "4000/15" }) });
+  const field = fake.elements.get("quality-range");
+  assert.equal(field.disabled, false);
+  sends.length = 0;
+  field.value = "5";
+  field.emit("change");
+  assert.deepEqual(sends.filter((m) => m.type === "quality"),
+                   [{ type: "quality", profile: "8000/30" }]);
 });
 
 test("a final error stops every attempt", (t) => {

@@ -28,7 +28,7 @@ class CaptureError(Exception):
     """The pipeline cannot start, or has stopped abnormally."""
 
 
-def make_throttle(max_fps: int, clock=time.monotonic):
+class Throttle:
     """Pad probe that caps the frame rate at `max_fps` frames per second.
 
     PipeWire delivers at a variable rate and `videorate` is unusable on this
@@ -39,31 +39,53 @@ def make_throttle(max_fps: int, clock=time.monotonic):
     adjustment would block the stream until the clock catches up with the old
     deadline.
 
-    `max_fps` at 0 returns a pass-through.
+    `max_fps` at 0 lets everything through.
+
+    **The ceiling changes live** (`set_max_fps`, quality slider 2). The probe
+    keeps the SLOT of the last kept frame, not a deadline: the deadline is
+    always that slot plus the CURRENT period, so a change takes effect at the
+    next frame, and the rules of 4.12 hold across it — no burst, no catch-up.
+    The probe runs on the source thread and the change comes from the asyncio
+    loop: both go through the lock of the throttle.
     """
-    if not max_fps:
-        return lambda pad, info: Gst.PadProbeReturn.OK
 
-    period = 1.0 / max_fps
-    state = {"next": None}
+    def __init__(self, max_fps: int, clock=time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._max_fps = max_fps
+        self._period = 1.0 / max_fps if max_fps else 0.0
+        self._slot = None
 
-    def probe(pad, info):
-        now = clock()
-        if state["next"] is not None and now < state["next"]:
-            return Gst.PadProbeReturn.DROP
-        if state["next"] is None:
-            # On start we begin from now plus one period. Otherwise the second
-            # frame would pass at once: a burst of one frame.
-            state["next"] = now + period
-        else:
-            next_time = state["next"] + period
-            # After a dead time, we start again from now plus one period.
-            # `max(now, ...)` would bring the deadline back to now exactly,
-            # and would let one frame too many through.
-            state["next"] = next_time if next_time > now else now + period
+    @property
+    def max_fps(self) -> int:
+        return self._max_fps
+
+    def set_max_fps(self, max_fps: int) -> None:
+        with self._lock:
+            self._max_fps = max_fps
+            self._period = 1.0 / max_fps if max_fps else 0.0
+
+    def __call__(self, pad, info):
+        now = self._clock()
+        with self._lock:
+            if self._period and self._slot is not None:
+                deadline = self._slot + self._period
+                if now < deadline:
+                    return Gst.PadProbeReturn.DROP
+                # After a dead time, we start again from now. Keeping the
+                # deadline as the slot would let the next frame through one
+                # period too early: a catch-up.
+                self._slot = deadline if deadline + self._period > now else now
+            else:
+                # On start, and without a ceiling: the slot is now. The next
+                # frame waits one whole period — no burst of one frame.
+                self._slot = now
         return Gst.PadProbeReturn.OK
 
-    return probe
+
+def make_throttle(max_fps: int, clock=time.monotonic) -> Throttle:
+    """The throttle of 4.12, adjustable live. See `Throttle`."""
+    return Throttle(max_fps, clock)
 
 
 X264_STAGE = ("x264enc tune=zerolatency speed-preset=veryfast pass=qual "
@@ -179,6 +201,9 @@ class VideoSender:
         self._pending_frame = None
         # Lives in the asyncio loop only: the `appsink` thread never touches it.
         self._catch_up_handle = None
+        # Built here, installed by `start()`: `apply_profile` changes THIS one
+        # live, and the session may call it before the first frame.
+        self._throttle = make_throttle(config.max_fps)
         # Number of repeat frames pushed. Read by the tests.
         self.repeats = 0
         # Real frames skipped in debt, and pending frames pushed later. Read by
@@ -289,7 +314,7 @@ class VideoSender:
 
         source = self._pipeline.get_by_name("src")
         source.get_static_pad("src").add_probe(
-            Gst.PadProbeType.BUFFER, make_throttle(self._config.max_fps))
+            Gst.PadProbeType.BUFFER, self._throttle)
 
         # **The bus is read by the asyncio loop, through its file
         # descriptor.** `add_signal_watch` attaches a source to the default
@@ -503,6 +528,29 @@ class VideoSender:
         self.caught_up += 1
         if self._config.repeat_ms:
             self._arm_repeat()
+
+    def apply_profile(self, kbps: int | None, fps: int) -> None:
+        """Changes both ceilings live. Called in the asyncio loop.
+
+        No restart of the pipeline, no new negotiation: the throttle and the
+        bucket are read by the GStreamer threads at every frame. `kbps` is
+        ignored without a bucket (`va`, which has no bitrate ceiling).
+
+        **The catch-up timer follows the new rate** (quality slider, 2). It
+        was armed for the debt at the OLD rate, and nothing else re-arms an
+        armed timer: `_sync_catch_up` only arms one when none is, and a frozen
+        screen brings no frame anyway. Without this, raising the quality while
+        a pending frame waits kept the old delay — 3.34 s instead of 0.46 s.
+        """
+        self._throttle.set_max_fps(fps)
+        if self._bucket is None:
+            return
+        with self._lock:
+            self._bucket.set_rate(kbps)
+            delay = self._bucket.seconds_to_zero()
+        if self._catch_up_handle is not None:
+            self._catch_up_handle.cancel()
+            self._catch_up_handle = self._loop.call_later(delay, self._catch_up)
 
     def _push(self, buffer):
         """Pushes a copy of the buffer towards `relay`. The lock is already held.
